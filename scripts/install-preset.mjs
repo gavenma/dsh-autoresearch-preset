@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 // Identity hashing must not depend on locale. `localeCompare` collates by
@@ -13,13 +15,71 @@ import { fileURLToPath } from 'node:url'
 const byCodeUnit = (left, right) => (left < right ? -1 : left > right ? 1 : 0)
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const destination = process.argv[2]
-const replaceConfig = process.argv.includes('--replace-config')
-const cleanTarget = process.argv.includes('--clean-target')
+const argv = process.argv.slice(2)
+// Flags that consume the next argument, so their value is never the destination.
+const valueFlags = new Set(['--register', '--dsh'])
+const destination = argv.find((arg, index) => !arg.startsWith('-') && !valueFlags.has(argv[index - 1]))
+const replaceConfig = argv.includes('--replace-config')
+const cleanTarget = argv.includes('--clean-target')
+const forceAccept = argv.includes('--force-accept')
+// `--register <profile>` (repeatable): add this bundle to a DSH profile through
+// the supported `dsh plugin` path. Omitted means copy-only, and the run says so.
+const registerProfiles = []
+for (let index = 0; index < argv.length; index += 1) {
+  if (argv[index] === '--register') {
+    const name = argv[index + 1]
+    if (!name || name.startsWith('-')) {
+      console.error('--register needs a profile name (for example: --register web)')
+      process.exit(2)
+    }
+    registerProfiles.push(name)
+    index += 1
+  }
+}
+// `--dsh <path>`: installed DSH tree handed to the compatibility gate when it is
+// not discoverable through DSH_INSTALL_ANCHOR, PATH, or the npx cache.
+const dshOptionIndex = argv.indexOf('--dsh')
+const dshOption = dshOptionIndex >= 0 ? argv[dshOptionIndex + 1] : null
+if (dshOptionIndex >= 0 && (!dshOption || dshOption.startsWith('-'))) {
+  console.error('--dsh needs the path of an installed @deepseek-ai/dsh package.json or tree')
+  process.exit(2)
+}
 
 if (!destination) {
-  console.error('Usage: node scripts/install-preset.mjs <DSH_HOME/.agent-presets/research> [--replace-config] [--clean-target]')
+  console.error('Usage: node scripts/install-preset.mjs <DSH_HOME/.agent-presets/research> [--replace-config] [--clean-target] [--register <profile>]... [--force-accept] [--dsh <path>]')
   process.exit(2)
+}
+
+// ── compatibility gate: refuse BEFORE touching the target ───────────────────
+// Copying files always succeeds; the preset breaks at MOUNT time when the
+// installed DSH changed a plugin Config schema or service surface under us. The
+// gate validates this checkout's composition + generated artifacts against the
+// installed tree's own declarations and fails closed. It runs before --clean-target
+// so a refused install cannot destroy a working deployment. --force-accept is
+// the explicit override, recorded in the receipt.
+const gateScript = path.join(root, 'scripts', 'verify-dsh-compat.mjs')
+const gateArgs = [gateScript, '--json']
+if (dshOption) gateArgs.push('--dsh', dshOption)
+const gateRun = spawnSync(process.execPath, gateArgs, { cwd: root, encoding: 'utf8' })
+let compatReport = null
+try {
+  compatReport = JSON.parse(gateRun.stdout)
+} catch { /* a crashed gate is reported through its stderr below */ }
+const compatOk = gateRun.status === 0 && compatReport?.ok === true
+if (!compatOk && !forceAccept) {
+  console.error('DSH compatibility check FAILED against ' + (compatReport?.dshVersion ?? 'an unresolved DSH installation') + ' — refusing to install this preset.')
+  const failures = Array.isArray(compatReport?.failures) && compatReport.failures.length > 0
+    ? compatReport.failures
+    : [{ check: 'gate', row: null, key: null, expected: 'a completed compatibility report', actual: (gateRun.stderr || gateRun.stdout || 'the compatibility gate produced no report').trim().slice(0, 4000) }]
+  for (const failure of failures) {
+    console.error('  - ' + [failure.check, failure.row === null || failure.row === undefined ? null : 'row=' + failure.row, failure.key === null || failure.key === undefined ? null : 'key=' + failure.key, 'expected=' + JSON.stringify(failure.expected), 'actual=' + JSON.stringify(failure.actual)].filter(Boolean).join(' '))
+  }
+  console.error('Fix the incompatibilities above, or re-run with --force-accept to install anyway (recorded in install-receipt.json).')
+  process.exit(1)
+}
+if (!compatOk) {
+  console.warn('--force-accept: installing despite a failed DSH compatibility check; '
+    + (compatReport?.failures?.length ?? 0) + ' incompatibility(ies) recorded in install-receipt.json.')
 }
 
 const target = path.resolve(destination)
@@ -40,7 +100,7 @@ if (cleanTarget && preservedConfig && !replaceConfig) fs.writeFileSync(installed
 // README/license/notice files, VCS/CI metadata — are never copied into a
 // mounted preset. The config file is deliberately NOT in this list: see the
 // "config: never touched unless instructed" block below.
-const runtimeAssets = ['agent.cordis.yml', 'preset.yml', 'roles', 'skills', 'tools']
+const runtimeAssets = ['agent.cordis.yml', 'preset.yml', 'cordis.patch.yml', 'roles', 'skills', 'tools']
 for (const relativePath of runtimeAssets) {
   const source = path.join(root, relativePath)
   if (!fs.existsSync(source)) {
@@ -49,6 +109,16 @@ for (const relativePath of runtimeAssets) {
   }
   fs.cpSync(source, path.join(target, relativePath), { recursive: true, force: true, errorOnExist: false })
 }
+
+// The bundle's own package manifest. `dsh.bundle.patch` is what makes this
+// directory a profile patch layer; without it the profile resolves no bundle.
+// It is generated by the build (bundle.package.json) and installed under the
+// name a Node package actually reads.
+const bundlePackageSource = path.join(root, 'bundle.package.json')
+if (!fs.existsSync(bundlePackageSource)) {
+  throw new Error('bundle.package.json is missing: run `npm run build:preset` before installing.')
+}
+fs.copyFileSync(bundlePackageSource, path.join(target, 'package.json'))
 
 // ── config: never touched unless instructed ─────────────────────────────────
 // A config.default.json that already exists at the target is left
@@ -105,10 +175,14 @@ for (const name of fs.readdirSync(installedTools)) {
   }
 }
 const mismatches = []
+// Two manifest slots are installed under their runtime names: the public config
+// template becomes the deployment's config.default.json, and the bundle package
+// manifest becomes the directory's package.json.
+const installedNameFor = (relativePath) => relativePath === 'config.example.json'
+  ? 'config.default.json'
+  : relativePath === 'bundle.package.json' ? 'package.json' : relativePath
 for (const [relativePath, expectedHash] of Object.entries(deployedManifest.files ?? {})) {
-  // The manifest's config slot tracks the public template; the installed
-  // preset carries the effective deployment config as config.default.json.
-  const probePath = relativePath === 'config.example.json' ? 'config.default.json' : relativePath
+  const probePath = installedNameFor(relativePath)
   const installedPath = path.join(target, probePath)
   if (!fs.existsSync(installedPath)) mismatches.push(relativePath + ': missing')
   else if (sha256File(installedPath) !== expectedHash) mismatches.push(relativePath + ': hash mismatch')
@@ -127,6 +201,18 @@ const installReceipt = {
   target,
   installedAt: new Date().toISOString(),
   verifiedFiles: Object.keys(deployedManifest.files ?? {}).length,
+  // The exact installed runtime this artifact was verified against. surfaceDigest
+  // is sha256 over the installed @deepseek-ai package name@version set, so a
+  // later upgrade invalidates the receipt instead of silently aging.
+  dshVersion: compatReport?.dshVersion ?? null,
+  surfaceDigest: compatReport?.surfaceDigest ?? null,
+  testedDsh: compatReport?.testedDsh ?? null,
+  compatGate: {
+    ok: compatOk,
+    forced: !compatOk,
+    failures: Array.isArray(compatReport?.failures) ? compatReport.failures.length : null,
+    unverifiable: Array.isArray(compatReport?.unverifiable) ? compatReport.unverifiable.length : null,
+  },
 }
 fs.writeFileSync(path.join(target, 'install-receipt.json'), JSON.stringify(installReceipt, null, 2) + '\n')
 
@@ -150,4 +236,76 @@ for (const [role, model] of usedModels) {
 }
 
 console.log(`Installed preset runtime assets into ${target}`)
-console.log('Start a new DSH session after installation so the preset generation is remounted.')
+
+// ── profile registration (RC2): the supported `dsh plugin` path ─────────────
+// Copying a directory registers nothing on 0.2.0: a preset exists only when a
+// profile composes an `@deepseek-ai/dsh-agent-preset` row, and that row arrives
+// as a BUNDLE LAYER. The bundle layer is selected by the profile's
+// `dsh.profile.bundles` list, which the shipped package manager owns. This runs
+// the ordinary CLI rather than editing the profile manifest, so package
+// resolution, the bundle list, and compatibility admission stay the harness's.
+// A `link:` dependency keeps the installed directory authoritative, so a later
+// reinstall updates the loaded code instead of leaving a stale hard-linked copy.
+const bundlePackage = readJson(bundlePackageSource)
+const bundleName = bundlePackage.name
+
+function locateDshCli() {
+  if (process.env.DSH_CLI) return process.env.DSH_CLI
+  const probe = spawnSync('sh', ['-c', 'command -v dsh'], { encoding: 'utf8' })
+  const found = probe.status === 0 ? probe.stdout.trim() : ''
+  return found || null
+}
+
+const registeredProfiles = []
+if (registerProfiles.length === 0) {
+  console.log('Preset assets are NOT registered with any profile yet: re-run with --register <profile> '
+    + '(for example --register web), because 0.2.0 mounts a preset only from a profile bundle layer.')
+} else {
+  const dshHome = process.env.DSH_HOME && process.env.DSH_HOME.trim()
+    ? path.resolve(process.env.DSH_HOME)
+    : path.join(os.homedir(), '.dsh')
+  const cli = locateDshCli()
+  if (!cli) {
+    console.error('Cannot register: no `dsh` executable found on PATH. Set DSH_CLI to the dsh entry point, '
+      + `or run manually: dsh plugin --profile <profile> add link:${target}`)
+    process.exitCode = 1
+  } else {
+    for (const profileName of registerProfiles) {
+      const profileDir = path.join(dshHome, 'profiles', profileName)
+      const profileManifestPath = path.join(profileDir, 'package.json')
+      if (!fs.existsSync(profileManifestPath)) {
+        console.error(`Cannot register into profile "${profileName}": ${profileManifestPath} does not exist.`)
+        process.exitCode = 1
+        continue
+      }
+      const bundles = readJson(profileManifestPath).dsh?.profile?.bundles ?? []
+      if (bundles.includes(bundleName)) {
+        console.log(`Profile "${profileName}" already lists ${bundleName}; registration is current.`)
+        registeredProfiles.push(profileName)
+        continue
+      }
+      console.log(`Registering ${bundleName} into profile "${profileName}" (dsh plugin … add link:${target})`)
+      const result = spawnSync(cli, ['plugin', '--profile', profileName, 'add', `link:${target}`], { encoding: 'utf8' })
+      if (result.status !== 0) {
+        console.error(`Registration into "${profileName}" failed (exit ${result.status}):\n${(result.stderr || '').trim()}`)
+        if (result.error) console.error(String(result.error.message))
+        process.exitCode = 1
+        continue
+      }
+      const after = readJson(profileManifestPath).dsh?.profile?.bundles ?? []
+      if (!after.includes(bundleName)) {
+        console.error(`Registration into "${profileName}" finished but ${bundleName} is absent from dsh.profile.bundles.`)
+        process.exitCode = 1
+        continue
+      }
+      console.log(`Registered ${bundleName} as a bundle layer of profile "${profileName}".`)
+      registeredProfiles.push(profileName)
+    }
+  }
+}
+
+console.log(registeredProfiles.length > 0
+  ? `Installed and registered for profile(s): ${registeredProfiles.join(', ')}. `
+    + 'An already-running DSH process keeps its current composition: start a new DSH process (or restart the app) '
+    + 'so the preset is mounted, then create a new session.'
+  : 'Start a new DSH session after installation so the preset generation is remounted.')

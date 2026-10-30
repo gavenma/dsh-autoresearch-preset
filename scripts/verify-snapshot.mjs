@@ -44,6 +44,12 @@ const requiredAssets = [
   'config.example.json',
   'preset.yml',
   'agent.cordis.yml',
+  // The 0.2.0 registration surface: the declarative preset row, the bundle patch
+  // a profile selects, and the bundle package manifest the installer publishes
+  // as the target's package.json.
+  'tools/preset-declare.mjs',
+  'cordis.patch.yml',
+  'bundle.package.json',
   ...collectVendor(path.join(root, 'tools', 'vendor')),
 ]
 

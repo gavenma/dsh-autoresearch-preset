@@ -35,6 +35,7 @@ Run `research_planner` with the full brief, verbatim outline, and traceability c
 - create one node per independently reviewable deliverable or section/component, splitting an outline item only when it contains separate outputs or parallel work;
 - create an assembly node when multiple outline components form one document, then the mandatory integration node;
 - retain all outline constraints as node acceptance criteria, project acceptance criteria, `expectedOutcome`, `test`, or `outputContract` fields;
+- when the outline names an agreed format or example, preserve a short output-specific presentation note in the relevant `expectedOutcome`; do not invent a default style, force distinct output kinds into one format, or add dependency edges solely to share formatting;
 - ensure every outline item has a traceable disposition and no node owns unapproved extra scope;
 - distinguish user-mandated structure from planner recommendations in the rationale;
 - return the canonical plan shape only (kind `autoresearch-plan`, object acceptance criteria with stable IDs, explicit budgets with zero counts for omitted scout/judge roles, per-node `outputContract`), with a complete DAG accepted by `autoresearch_plan_validate`.
@@ -50,10 +51,11 @@ Use the same planning AutoReason loop and budgets as `research-project`. Pass th
 - dependencies preserve required ordering without serializing independent work;
 - all constraints and acceptance tests are mechanically represented;
 - the integration node depends on every leaf, and assembly is present when required;
-- proposed additions are labeled as recommendations and require user approval when they change scope.
+- proposed additions are labeled as recommendations and require user approval when they change scope;
+- agreed formatting examples are retained where relevant, absent examples do not produce invented formatting rules, and different output kinds may use different presentation structures.
 
 After every planning pass, extract and run `autoresearch_plan_validate`. Before presentation, reconcile `outline-traceability.md` against the winning plan and require every referenced node and criterion ID to resolve. If a required item has no mapping, do not present the plan; ask the user or run another planner refinement pass.
 
 ## Handoff
 
-After approval, write the same approved canonical `plan.json` and empty `state.json`, create or reconcile Linear issues one per node, and continue with the standard `research-project` execution procedure. Do not create a second executor, alternate issue schema, or outline-specific runtime state.
+After approval, write the same approved canonical `plan.json` and empty `state.json`, create or reconcile Linear issues one per node, and continue with the standard `research-project` execution procedure. That procedure includes the read-only `autoresearch_publish_preflight` before `autoresearch_finalize_run` for any exposed TeX/rebuildable deliverable and one `autoresearch_close_node` close-out per finished node, so an outline that prescribes a compiled or rebuildable deliverable inherits the same closure rules (see `research-project` → "Publish preflight and close-out"). Do not create a second executor, alternate issue schema, or outline-specific runtime state.

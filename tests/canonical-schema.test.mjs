@@ -15,6 +15,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { plan as canonicalPlan, node as canonicalNode, criterion, projectState } from './helpers/canonical-fixtures.mjs'
 import { core } from './helpers/canonical-fixtures.mjs'
+import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-manifest.json'), 'utf8'))
@@ -250,13 +251,12 @@ assert.equal(core.detectLegacyShape(validCanonical), null, 'canonical plans have
     },
   })
   await fs.rm(tmpRoot, { recursive: true, force: true })
-  // 55 tools from the canonical cut + 3 Phase 4 coordinator-only Linear
-  // tools (linear_get_node_context, linear_update_node_context,
-  // linear_post_evidence_event; plan §7.3-7.6) + 3 Phase 5 feedback tools
-  // (autoresearch_submit_feedback, autoresearch_record_feedback_triage,
-  // autoresearch_close_feedback; plan §8.1/§8.2/§8.4).
-  assert.equal(registered.size, 62, 'all 62 model tools are registered')
-  assert.equal(Object.keys(generatedSchemas).length, 62, 'the generated boundary covers all 62 tools')
+  // The generated boundary and the mounted registration surface must agree
+  // exactly. The exact tool COUNT is owned by the core's
+  // TOOL_PARAMETER_DEFINITIONS (parallel workstreams add tools), so this pins
+  // the invariant — every generated tool is registered and nothing else is —
+  // instead of a hard-coded number that silently goes stale.
+  assert.equal(registered.size, Object.keys(generatedSchemas).length, 'every generated tool is registered, and every registered tool is generated')
   for (const [name, definition] of registered) {
     assert.ok(generatedSchemas[name] !== undefined, 'generated schema exists for ' + name)
     assert.deepEqual(definition.parameters, generatedSchemas[name], 'tool ' + name + ' parameter schema equals the generated schema')
@@ -275,7 +275,39 @@ assert.equal(core.detectLegacyShape(validCanonical), null, 'canonical plans have
   assert.equal(generatedSchemas.autoresearch_record_acceptance.properties.criteria.items.additionalProperties, false)
   assert.equal(generatedSchemas.autoresearch_record_feedback_triage.properties.items.items.additionalProperties, false)
   assert.equal(generatedSchemas.linear_update_node_context.properties.state.additionalProperties, false)
-  assert.deepEqual(generatedSchemas.autoresearch_candidate_eligibility.properties.candidatePaths.additionalProperties, { type: 'string' })
+
+  // Dynamic maps are OPEN objects carrying their value shape in a description,
+  // never typed maps: the running harness's enforced subset has no
+  // `patternProperties` and requires `additionalProperties` to be a boolean, so
+  // a typed map registered fine and was only rejected later, by the PTC SDK
+  // projection and the host runner's validation.
+  const openMaps = [
+    [generatedSchemas.autoresearch_candidate_eligibility.properties.candidatePaths, 'autoresearch_candidate_eligibility.candidatePaths'],
+    [generatedSchemas.autoresearch_anonymize_candidates.properties.candidatePaths, 'autoresearch_anonymize_candidates.candidatePaths'],
+    [generatedSchemas.autoresearch_project_status.properties.cursor, 'autoresearch_project_status.cursor'],
+    [generatedSchemas.autoresearch_coverage_validate.properties.nodeOutputs, 'autoresearch_coverage_validate.nodeOutputs'],
+    [generatedSchemas.autoresearch_tex_final_check.properties.nodeOutputs, 'autoresearch_tex_final_check.nodeOutputs'],
+    [generatedSchemas.autoresearch_record_acceptance.properties.commandChecks.items.properties.envFacts, 'autoresearch_record_acceptance.commandChecks[].envFacts'],
+  ]
+  for (const [node, location] of openMaps) {
+    assert.equal(node.additionalProperties, true, location + ' must be an open object')
+    assert.equal(typeof node.description, 'string', location + ' must state its value shape for the model')
+  }
+
+  // Every generated parameter schema must be inside the schema subset the
+  // RUNNING harness enforces. This is the check the registration path never
+  // performed, which is how six schemas shipped outside the subset.
+  const { modules } = findRc2Anchor()
+  const { assertSupportedJsonSchema } = await import(pathToFileURL(path.join(modules, 'dsh-tools', 'lib', 'index.js')).href)
+  const unsupported = []
+  for (const [name, schema] of Object.entries(generatedSchemas)) {
+    try {
+      assertSupportedJsonSchema(schema)
+    } catch (error) {
+      unsupported.push(name + ' (' + (error?.message ?? String(error)) + ')')
+    }
+  }
+  assert.deepEqual(unsupported, [], 'every generated tool parameter schema must be inside the harness subset')
 }
 
 console.log('canonical schema tests passed for generation ' + manifest.generation)

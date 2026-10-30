@@ -1,0 +1,9 @@
+# AUTO-GENERATED bundle patch, generation f295a8687206.
+#
+# Loaded as a profile bundle layer (see `dsh.bundle.patch` in package.json).
+# The inserted row declares the preset; the loader anchors its `./`-relative
+# name to THIS file's directory, so the declaration module resolves inside
+# the installed bundle.
+- insert:
+    - id: preset-research
+      name: ./tools/preset-declare.mjs

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { Writable } from 'node:stream'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { renderPdfPages } from '../tools/fetch-source.mjs'
 
@@ -146,11 +147,42 @@ const subprocess = {
     async writeText(target, content) { await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, content) },
     async stat(target) { try { return await fs.stat(target) } catch { return undefined } },
     async listDir(target) { try { return (await fs.readdir(target, { withFileTypes: true })).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' })) } catch { return [] } },
+    // The harness has no binary-write primitive, so a fetched PDF is staged
+    // through a confined `sh -c 'cat > "$1"'`; the mock below honours the same
+    // contract by writing whatever arrives on the raw stdin pipe.
+    async writeBytes(target, data) { await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, Buffer.from(data)) },
+    async remove(target) { await fs.rm(target, { force: true }) },
+  }
+  const stagingSubprocess = {
+    // Absolute program paths resolve to themselves (mkdir/rm/sh staging), and
+    // the rasterizer resolves through the real host lookup.
+    async resolveExecutable(name) {
+      if (path.isAbsolute(name)) return name
+      return await subprocess.resolveExecutable(name)
+    },
+    spawn(spec) {
+      if (spec.argv[0] === '/bin/sh') {
+        const chunks = []
+        const stdin = new Writable({ write(chunk, encoding, callback) { chunks.push(Buffer.from(chunk)); callback() } })
+        return {
+          stdin,
+          done: new Promise((resolve) => stdin.on('finish', async () => {
+            await fs.writeFile(spec.argv[4], Buffer.concat(chunks))
+            resolve({ exitCode: 0 })
+          })),
+          collected: {
+            stdout: { readFrom: async () => ({ text: '' }) },
+            stderr: { readFrom: async () => ({ text: '' }) },
+          },
+        }
+      }
+      return subprocess.spawn(spec)
+    },
   }
   orchestrator.apply({
     get(name) {
       if (name === 'fs') return fileService
-      if (name === 'subprocess') return subprocess
+      if (name === 'subprocess') return stagingSubprocess
       if (name === 'tools') return { register(definition) { registered.set(definition.name, definition) } }
       return undefined
     },
@@ -173,7 +205,7 @@ const subprocess = {
     const [entry] = result.results
     assert.equal(entry.pageImages.ok, true)
     assert.deepEqual(entry.pageImages.pages, [1])
-    assert.match(entry.pageImages.paths[0], /evidence\/pages\/page-01[-\d]*\.png$/, 'page images land under the run evidence tree')
+    assert.match(entry.pageImages.paths[0], /evidence\/pages\/source-01\/page-01[-\d]*\.png$/, 'page images land under a per-source run evidence directory')
     assert.match(result.instruction, /read_image/, 'the result tells the caller to actually look at the pages')
     assert.ok(await fs.readFile(entry.pageImages.paths[0]).then((bytes) => bytes.length > 1000), 'the returned path is a real image')
   } finally {

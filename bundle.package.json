@@ -1,0 +1,13 @@
+{
+  "name": "dsh-autoresearch-preset",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "AutoResearch Project Mode preset for DeepSeek Harness.",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "testedDsh": "0.2.1-rc.5"
+  }
+}

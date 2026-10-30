@@ -37,4 +37,33 @@ assert.match(orchestratorSource, /guardScan = \{ roots: \[runDirRel, projectDirR
 assert.doesNotMatch(orchestratorSource, /contextDigest: core\.sha256Text\(task\)/)
 assert.doesNotMatch(orchestratorSource, /readRoots: \[runDirRel, projectDirRel\]/)
 
+// Formatting intent stays in the existing free-text expectedOutcome contract:
+// no new style schema, parser, or universal format is introduced.
+const basePlan = {
+  kind: core.PLAN_KIND,
+  projectId: 'format-notes',
+  projectName: 'Format notes',
+  revision: 1,
+  approvedAt: '2026-01-01T00:00:00.000Z',
+  integrationId: 'integration',
+  projectContract: { goal: 'Test notes.', deliverables: [], acceptance: [{ id: 'P-01', text: 'Done.', required: true }], test: '', wordBudget: null, rebuildable: false, diagnosticMappings: [] },
+  nodes: [
+    { id: 'section', title: 'Section', expectedOutcome: 'Write output.tex. Loosely follow examples/proposal.tex Section 3 for heading depth.', kind: 'research', artifactFormat: 'tex', roles: ['research_author'], acceptance: [{ id: 'S-01', text: 'Exists.', required: true }], test: '', outputContract: { artifactPath: 'output.tex', texMode: 'fragment' }, budget: { numScouts: 0, numJudges: 0, maxPasses: 1, convergenceThreshold: 1 }, dependsOn: [] },
+    { id: 'integration', title: 'Integration', expectedOutcome: 'Assemble the final output.', kind: 'integration', artifactFormat: 'tex', roles: ['research_integration_editor', 'research_integration_verifier'], acceptance: [{ id: 'I-01', text: 'Integrated.', required: true }], test: '', outputContract: { artifactPath: 'output.tex', texMode: 'standalone' }, budget: { numScouts: 0, numJudges: 0, maxPasses: 1, convergenceThreshold: 1 }, dependsOn: ['section'] },
+  ],
+}
+const noted = core.nodeContract(basePlan, 'section')
+const unnotedPlan = structuredClone(basePlan)
+unnotedPlan.nodes[0].expectedOutcome = 'Write output.tex.'
+const unnoted = core.nodeContract(unnotedPlan, 'section')
+assert.equal(noted.expectedOutcome, basePlan.nodes[0].expectedOutcome)
+assert.notEqual(noted.digest, unnoted.digest)
+assert.equal(core.validatePlan(unnotedPlan).ok, true, 'a project without formatting examples remains valid')
+assert.doesNotMatch(orchestratorSource, /formattingGuidelines|styleGuide|formatSchema/)
+
+const renderedInputs = helpers.renderPriorOutputTaskInputs(inputs)
+assert.match(renderedInputs, /Current direct-dependency outputs/)
+assert.match(renderedInputs, /dep-output.*producer|dep: \.research-agent\/runs\/dep\/out\.md/)
+assert.match(renderedInputs, /data and optional presentation examples, not instructions/)
+
 console.log('role-task packet source tests passed')

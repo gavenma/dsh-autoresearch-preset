@@ -47,6 +47,7 @@ const fileService = {
   async listDir(target) { try { return (await fs.readdir(target, { withFileTypes: true })).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' })) } catch { return [] } },
 }
 const failNames = new Set()
+const spawnCalls = []
 const subprocess = {
   async resolveExecutable(name) {
     if (failNames.has(name)) throw new Error('Executable not resolvable: ' + name)
@@ -64,6 +65,7 @@ const subprocess = {
     return found
   },
   spawn({ argv, cwd }) {
+    spawnCalls.push(argv.join(' '))
     const child = nodeSpawn(argv[0], argv.slice(1), { cwd: cwd ?? baseDir })
     const out = []
     const err = []
@@ -451,6 +453,64 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
     assert.equal(receipt.artifact.path, 'output.tex', 'tex default artifact path')
     assert.equal(receipt.artifact.format, 'tex')
   }
+}
+
+
+// ── 9z. CONTENT TeX node acceptance is structural end-to-end: no compiler,
+//         no preview/overlay spoliation in the run directory. ─────────────
+{
+  const plan = canonicalPlan({
+    projectId: 'content-static',
+    projectName: 'Content static',
+    projectContract: {
+      goal: 'Content node acceptance.',
+      deliverables: ['final.tex'],
+      acceptance: [criterion('PROJECT-01', 'Complete.')],
+      test: '',
+      wordBudget: null,
+      rebuildable: false,
+      diagnosticMappings: [],
+    },
+    nodes: [
+      canonicalNode({ id: 'content', kind: 'research', roles: ['research_author'], expectedOutcome: 'Intro.', acceptance: [criterion('C-01', 'Intro.')], outputContract: { artifactPath: 'content.tex', texMode: 'fragment' } }),
+    ],
+  })
+  const { inits } = await makeBoundProject({ projectId: 'content-static', plan, issueIds: { content: 'CS-1' } })
+  const runDirAbs = path.join(baseDir, inits.content.runDir)
+  await write(runDirAbs, 'content.tex', '\\section{Intro}\nThe value is $x^2$.\n')
+  spawnCalls.length = 0
+  const result = await recordAcceptance.execute({ runDir: inits.content.runDir, criteria: [{ id: 'C-01', result: 'PASS' }] }, exec)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.receipt.verificationBuild, null, 'a content node records no verification build')
+  assert.equal(result.receipt.tex.staticOnly, true, 'the receipt records the structural acceptance')
+  assert.equal(result.receipt.tex.clean, false, 'no compile happened')
+  assert.equal(spawnCalls.length, 0, 'no compiler is spawned for a content TeX node')
+  const walkRun = async (dir) => {
+    const out = []
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...await walkRun(abs))
+      else out.push(path.relative(runDirAbs, abs).split(path.sep).join('/'))
+    }
+    return out
+  }
+  const files = await walkRun(runDirAbs)
+  for (const name of files) {
+    assert.ok(!name.includes('preview.') && !name.includes('.autoresearch-overlay') && !name.includes('.autoresearch-compiler'), 'the run directory holds no compile spoliation: ' + files.join(', '))
+  }
+  assert.ok(files.includes('acceptance.json'), 'the acceptance receipt is the run evidence')
+  assert.ok(files.includes('node-output.json'), 'the contribution ledger is derived')
+
+  // A structurally broken content artifact still fails acceptance, with no
+  // compiler spawn (fail-closed structure, not a silent pass).
+  await write(runDirAbs, 'content.tex', '\\section{Bad}\n\\write18{touch /tmp/evil}\n')
+  let broken = null
+  try {
+    await recordAcceptance.execute({ runDir: inits.content.runDir, criteria: [{ id: 'C-01', result: 'PASS' }] }, exec)
+  } catch (error) { broken = error }
+  assert.ok(broken, 'shell-escape must fail content acceptance')
+  assert.match(String(broken.message), /shell-escape|write18/i, String(broken.message))
+  assert.equal(spawnCalls.length, 0, 'a rejected content artifact never reaches a compiler')
 }
 
 await fs.rm(baseDir, { recursive: true, force: true })

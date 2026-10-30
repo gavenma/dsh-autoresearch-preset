@@ -1,7 +1,11 @@
 // Phase 2 (dependency preflight, gate 5) — one concise closed-shape report:
 //   - findings are exactly { severity, owner, blocked, missing, remediation };
-//   - web provider ambiguity is a named blocker (each provider listed), never
-//     collapsed into a generic degraded result — ambiguity ≠ missing;
+//   - web provider ambiguity is a named blocker when the deployment can be
+//     READ (each provider listed), never collapsed into a generic degraded
+//     result — ambiguity ≠ missing. On a DSH line that exposes no configured
+//     provider id (0.2.1 moved selection into volatile config), >1 usable
+//     providers is an honest `unverifiable` WARNING instead of a false
+//     blocker (the host seam still resolves its own selection);
 //   - a missing judge panel is a typed blocker that fails closed (no silent
 //     advisory downgrade at dispatch);
 //   - coordinator-only authorities and the deterministic footer are always
@@ -123,7 +127,7 @@ function assertClosedShape(result) {
   assert.match(routes[0].remediation, /3 node x role routes resolve/)
   const fetchLine = findingsFor(result, 'web-fetch provider')[0]
   assert.equal(fetchLine.severity, 'info')
-  assert.match(fetchLine.remediation, /exactly one usable provider: fetch-a/)
+  assert.match(fetchLine.remediation, /exactly one usable web-fetch provider: fetch-a/)
   assert.equal(findingsFor(result, 'TeX tooling')[0].severity, 'info')
   assert.equal(findingsFor(result, 'PDF rasterizer')[0].severity, 'info')
   assert.equal(findingsFor(result, 'workspace scratch')[0].severity, 'info')
@@ -136,9 +140,16 @@ function assertClosedShape(result) {
   }
 }
 
-// ── 2. web-fetch ambiguity: a named blocker, never a generic degraded ───────
+// ── 2. web-fetch ambiguity WITHOUT a configured id: a named blocker ─────────
 {
   web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
+  // The REAL installed rc.5 service: the selection is a schemastery volatile on
+  // a public-ish `config` field reading `undefined` when nothing is selected.
+  // Readable-unset + two usable providers is a GENUINE, verifiable ambiguity.
+  web.config = {
+    searchProvider: { get: () => undefined },
+    fetchProvider: { get: () => undefined },
+  }
   try {
     const result = await preflight.execute(argsBase, exec)
     assert.equal(result.blocked, true)
@@ -149,10 +160,137 @@ function assertClosedShape(result) {
     assert.equal(ambiguous[0].blocked, true)
     assert.match(ambiguous[0].remediation, /fetch-a/)
     assert.match(ambiguous[0].remediation, /fetch-b/)
-    assert.match(ambiguous[0].remediation, /pick one explicit default in config/)
+    assert.match(ambiguous[0].remediation, /select one explicitly/)
+    assert.match(ambiguous[0].remediation, /WEB_PROVIDER_AMBIGUOUS/)
     assert.doesNotMatch(ambiguous[0].remediation, /degraded/)
+    // The same readable-unset selection is NOT reported as unverifiable.
+    assert.ok(!result.findings.some((finding) => /UNVERIFIABLE/.test(finding.remediation)))
+  } finally {
+    delete web.config
+    web.fetchProviders.delete('fetch-b')
+  }
+}
+
+// ── 2u. UNREADABLE selection shape + >1 providers: an honest WARNING ────────
+// If a future DSH line exposes neither the volatile config nor the legacy ids,
+// the preset must not fabricate an ambiguity blocker for a deployment the host
+// may have configured correctly; it reports that it cannot verify the choice.
+{
+  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
+    const unverifiable = findingsFor(result, 'web-fetch provider')
+    assert.equal(unverifiable.length, 1)
+    assert.equal(unverifiable[0].severity, 'warning')
+    assert.equal(unverifiable[0].blocked, false)
+    assert.match(unverifiable[0].remediation, /fetch-a/)
+    assert.match(unverifiable[0].remediation, /fetch-b/)
+    assert.match(unverifiable[0].remediation, /WEB_PROVIDER_SELECTION_UNVERIFIABLE/)
+    assert.match(unverifiable[0].remediation, /verify the web row config/i)
+    assert.doesNotMatch(unverifiable[0].remediation, /degraded/)
   } finally {
     web.fetchProviders.delete('fetch-b')
+  }
+}
+
+// ── 2a. a READABLE deployment with no selection and >1 providers is a blocker ─
+// The ambiguity report survives exactly where it can be verified: the config
+// shape is readable and it names nothing.
+{
+  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
+  web.config = { fetchProvider: { get: () => null }, searchProvider: { get: () => 'search-a' } }
+  // A readable shape whose selection is malformed (null, not a string) is still
+  // a readable deployment with no usable selection: blocker, not unverifiable.
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, true)
+    const ambiguous = findingsFor(result, 'web-fetch provider')
+    assert.equal(ambiguous.length, 1)
+    assert.equal(ambiguous[0].severity, 'blocker')
+    assert.equal(ambiguous[0].owner, 'workspace')
+    assert.equal(ambiguous[0].blocked, true)
+    assert.match(ambiguous[0].remediation, /fetch-a/)
+    assert.match(ambiguous[0].remediation, /fetch-b/)
+    assert.match(ambiguous[0].remediation, /select one explicitly/)
+    assert.match(ambiguous[0].remediation, /WEB_PROVIDER_AMBIGUOUS/)
+    assert.doesNotMatch(ambiguous[0].remediation, /degraded/)
+  } finally {
+    delete web.config
+    web.fetchProviders.delete('fetch-b')
+  }
+}
+
+// ── 2a2. the DSH 0.2.1 volatile config shape resolves the configured provider ─
+// 0.2.1 removed the runtime `fetchProviderId` fields and made the selection a
+// schemastery volatile read by a private config field. The probe must read that
+// public volatile shape, not just the legacy field.
+{
+  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
+  web.config = { fetchProvider: { get: () => 'fetch-b' }, searchProvider: { get: () => 'search-a' } }
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
+    const fetchLine = findingsFor(result, 'web-fetch provider')[0]
+    assert.equal(fetchLine.severity, 'info', JSON.stringify(fetchLine))
+    assert.match(fetchLine.remediation, /explicitly configured provider "fetch-b"/)
+  } finally {
+    delete web.config
+    web.fetchProviders.delete('fetch-b')
+  }
+}
+
+// ── 2b. the SAME two providers are healthy when one is explicitly selected ──
+// The host seam resolves `fetchProvider` first; cardinality is only a fallback.
+{
+  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
+  web.fetchProviderId = 'fetch-b'
+  web.searchProviderId = 'search-a'
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    const fetchLine = findingsFor(result, 'web-fetch provider')[0]
+    assert.equal(fetchLine.severity, 'info', JSON.stringify(fetchLine))
+    assert.match(fetchLine.remediation, /explicitly configured provider "fetch-b"/)
+    assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
+  } finally {
+    delete web.fetchProviderId
+    delete web.searchProviderId
+    web.fetchProviders.delete('fetch-b')
+  }
+}
+
+// ── 2c. a configured id that is NOT registered is a blocker even alone ──────
+// The reverse mis-report of a count-based check: one usable provider plus a
+// selection naming a different, absent one is NOT healthy.
+{
+  web.fetchProviderId = 'fetch-missing'
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, true)
+    const finding = findingsFor(result, 'web-fetch provider')[0]
+    assert.equal(finding.severity, 'blocker')
+    assert.equal(finding.owner, 'harness')
+    assert.match(finding.remediation, /configured as "fetch-missing"/)
+    assert.match(finding.remediation, /WEB_PROVIDER_CONFIGURED_MISSING/)
+  } finally {
+    delete web.fetchProviderId
+  }
+}
+
+// A BLANK configured id is still a selection: the web seam keeps an empty
+// string (it only coalesces null/undefined) and looks the raw value up, so the
+// preflight must report it missing instead of trimming it away and calling the
+// deployment healthy right up to the first search.
+{
+  web.fetchProviderId = ''
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, true, 'a blank provider id is a selection, not an absent one')
+    const finding = findingsFor(result, 'web-fetch provider')[0]
+    assert.equal(finding.severity, 'blocker')
+    assert.match(finding.remediation, /WEB_PROVIDER_CONFIGURED_MISSING/)
+  } finally {
+    delete web.fetchProviderId
   }
 }
 

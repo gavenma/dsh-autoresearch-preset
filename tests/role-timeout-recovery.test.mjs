@@ -61,8 +61,6 @@ const base = {
   task: 'write the artifact',
   parent: { id: 'parent' },
   signal: new AbortController().signal,
-  persona: 'role persona',
-  toolFilter: { allow: ['read'] },
   agentOptions: { provider: 'acme', model: 'alpha' },
   outputMode: 'text',
   logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', nodeId: 'node-1', contractDigest: 'contract-1', pass: 0, step: 'author', role: 'research_author', route: { provider: 'acme', model: 'alpha' } },
@@ -74,16 +72,15 @@ const base = {
   let starts = 0
   let timer = null
   let disposed = 0
-  const startSubagent = async (request) => {
+  const startChild = async (request, context = {}) => {
     starts += 1
     timer() // fire the scheduled timeout once the child is running
     return {
-      id: 'hanging-child',
-      localAgent: { options: request.agentOptions ?? {} },
+      childId: 'hanging-child',
       // The child never produces a result; only the timeout ends the attempt.
       result: new Promise((resolve) => {
-        if (request.signal.aborted) resolve(textResult('', 'aborted'))
-        else request.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
+        if (context.signal.aborted) resolve(textResult('', 'aborted'))
+        else context.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
       }),
       async dispose() { disposed += 1 },
     }
@@ -92,7 +89,7 @@ const base = {
     ...base,
     fops,
     runDir: '/run',
-    startSubagent,
+    startChild,
     maxAttempts: 1,
     timeoutMs: 25,
     createAbortController: () => new AbortController(),
@@ -126,7 +123,7 @@ const base = {
     ...base,
     fops,
     runDir: '/run',
-    startSubagent,
+    startChild,
     maxAttempts: 1,
     timeoutMs: 25,
     createAbortController: () => new AbortController(),
@@ -144,16 +141,15 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = {
-    async startSubagent() {
+    async startChild() {
       return {
-        id: 'error-child',
-        localAgent: { options: {} },
+        childId: 'error-child',
         result: Promise.resolve(textResult('partial prose before the failure', 'error')),
         async dispose() {},
       }
     },
   }
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'provider-error')
   assert.equal(result.outputRef.complete, false, 'a failed attempt is recoverable, never accepted')
   assert.ok(result.outputRef.hash.length === 64)

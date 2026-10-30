@@ -168,6 +168,21 @@ A JSON object with:
 Open questions, known limitations, and any kick-back findings that need
 coordinator routing (owning node + affected contribution ids + required change).
 
+## Final document controls
+
+- The project exposes as many assembled masters as it needs (main, appendix,
+  supplement, separate documents); each project file appears exactly once.
+  Content nodes produced sections; do not introduce per-node documents.
+  Assembled masters beyond the one you integrate are produced by their own
+  assembly nodes (the only other compiling kind) — do not compile them per
+  section here.
+- Resolve referenced assets/fragments from the project view (integration run dir,
+  node run dirs, workspace root) — never mirror the whole tree into a run dir.
+- Do the style and formatting pass ONCE here, at the end, then compile the master
+  once. Content nodes are not compiled individually; do not re-run per-section
+  builds. Use `autoresearch_tex_final_check` / `autoresearch_render_preview` for
+  the final verification and page inspection.
+
 ## Audit certificate style
 
 When the audit certificate (or integration notes) names LaTeX commands or macro
@@ -189,7 +204,8 @@ declared list is not published, and the project's format is whatever the
 contract exposes — a Markdown or PDF-only product has no TeX requirement.
 
 Finalize applies the exposure policy (see the "Output policy (finalize —
-single source of truth)" section of skills/research-project/SKILL.md): the
+single source of truth)" and "Publish preflight and close-out" sections of
+skills/research-project/SKILL.md): the
 declared list goes to
 `outputs/<projectId>/` at its exact declared paths; an exposed TeX master
 pulls its minimal local source-support closure (inputs, graphics, labels —
@@ -200,3 +216,12 @@ final-build closure and the bibliography union; internal evidence reaches
 the user only through explicit `diagnosticMappings` entries under `audit/`.
 Scratch and compiler byproducts stay in owned temporary paths — never in
 `outputs/`.
+
+Before the coordinator finalizes, `autoresearch_publish_preflight` reports
+every remaining closure violation at once (it is the read-only form of the
+same gate): active LaTeX is scanned with comments and verbatim spans
+stripped, `./`-prefixed targets are normalized, every `\ref` needs its
+`\label`, binary closure companions are hashed as bytes, and absolute build
+inputs must sit under the installed system TeX's trusted roots (user HOME
+texmf trees are rejected as machine-local). A graphic or fragment you rely
+on but do not stage into the run directory is an error at publication.

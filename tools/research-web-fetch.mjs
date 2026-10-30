@@ -3,12 +3,13 @@ import { fetchDirect, normalizeConfig } from './fetch-source.mjs'
 // OPTIONAL fallback provider: registers the anonymous HTTP(S)+PDF fetcher on the
 // host `web` service.
 //
-// This row is deliberately NOT mounted by `agent.cordis.yml`. 0.1.5's base
-// bundle mounts `@deepseek-ai/dsh-web-fetch-http` for every profile, and the
-// `web` capability resolves to EXACTLY ONE usable provider — registering a
-// second one raises `WEB_PROVIDER_AMBIGUOUS` for `ctx.web.fetch()` and for
-// `autoresearch_dependency_preflight`. Mount this row only on a deployment
-// whose host mounts no fetch provider at all.
+// This row is deliberately NOT mounted by `agent.cordis.yml`: the base bundle
+// pins `fetchProvider: http`, so the host already answers every fetch, and DSH
+// 0.2.x resolves a CONFIGURED provider id before cardinality. Mounting this row
+// therefore registers a provider that is never selected — inert, not an error
+// (`WEB_PROVIDER_AMBIGUOUS` is the no-selection case: two usable providers and
+// nothing configured). Mount it only on a deployment whose host mounts no
+// fetch provider at all.
 //
 // The transport and PDF extraction live in `./fetch-source.mjs`, shared with the
 // standard-first coordinator path, so this file holds only the provider shape.

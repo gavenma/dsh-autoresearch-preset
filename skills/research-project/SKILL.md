@@ -35,17 +35,21 @@ The workspace `.research-agent/` directory is the single runtime artifact root f
   workspace-relative. Run-internal artifact names are always confined to the
   run directory.
 - **Declared needs:** the scanner-derived declared needs are the source of
-  truth at TeX acceptance; a hand-filled declared-list mismatch is a recorded
-  non-blocking drift warning, not a failure. When `declared` is omitted at
-  acceptance, the node contract's `outputContract` fills it automatically.
+  truth at TeX acceptance; a hand-filled declared-list mismatch against a
+  previously non-empty list is a recorded non-blocking drift warning, not a
+  failure, and an empty declared category adds no per-item drift noise (the
+  derived list is recorded once). When `declared` is omitted at acceptance,
+  the node contract's `outputContract` fills it automatically.
 - **Blind judging:** `autoresearch_anonymize_candidates` returns flat typed
   dispatch primitives per judge (`judgePacketPath`, `judgePacketHash`,
   `pass`, `judge`, `judgeCount`, `runDigest`, `contextDigest`) with integer
   zero-based passes; pass them verbatim to `autoresearch_run_role`. Never
   re-derive paths or maps.
-- **Binary hashing:** `.pdf/.png/.jpg/.jpeg/.gif/.gz/.zip/.bin` artifacts are
-  hashed as raw bytes; text is decoded only when text inspection is required.
-  Publication copies every entry byte-exactly.
+- **Hashing is bytes-first.** Every published and closure file is SHA-256'd
+  over its raw bytes; text is decoded only where content itself is scanned. A
+  binary a build legitimately needs (a local font cache, a data file) is a
+  normal closure companion, and a refused hash names the class (missing /
+  unreadable / too large). Publication copies every entry byte-exactly.
 - **Revision routing:** `autoresearch_revision_request` resets the owning
   node(s) and the transitive downstream closure in one state transaction,
   projecting causal holds to Linear. It never rewrites the approved DAG, so
@@ -188,9 +192,9 @@ Rules:
   `research_integration_verifier`), no scouts/judges, no A/B/AB loop. Nothing
   may depend on it; it must cover every leaf.
 - Document rewrites decompose at section level: one node per
-  section/component, ONE assembly node that merges the drafts and runs the
-  global preservation/compilation checks, and the integration node
-  re-verifies the assembled whole.
+  section/component, one assembly node per assembled master document that
+  merges the drafts and runs the global preservation/compilation checks, and
+  the integration node re-verifies the assembled whole.
 
 ### state.json
 
@@ -256,17 +260,32 @@ description (machine-owned block); `state.json` stores only the
 
 ## Permissions (truthful — prompt text is never the boundary)
 
-- Roles run ONLY through `autoresearch_run_role` with per-role tool-name
-  allowlists; the coordinator never hands roles its own tools.
-- Each role runs on its own narrow allowlist, and those narrow tools ARE
-  granted: `read` and `read_image` to EVERY role, `web_search` to
-  planner/scout, `bash` to unit_tester, `write`/`edit`/`bash` to coder. Only
-  the BROAD baseline (`grep`, `glob`, and the other tools outside a role's
-  declared ceiling) stays locked, because DSH does not expose a per-child
-  preventive path/egress adapter seam to this preset.
-  `autoresearch_capability_probe` records coordinator-adapter diagnostics only
-  and cannot unlock that broader child tooling; read the per-role truth with
-  `autoresearch_get_role_profile` rather than relying on this summary.
+- Roles run ONLY through `autoresearch_run_role`, and the coordinator never
+  hands roles its own tools. On DSH 0.2.1 a role child's whole composition is
+  an Agent Preset: the runner derives a child preset per dispatch from the
+  resolved role prompt (the preset persona) and that role's resolved tool set
+  (the preset's tool composition), registers it with the host preset registry,
+  selects it by id in the `subagents.startActivation` request, and
+  releases it from the preset roster after teardown (no role presets remain
+  registered at rest). The call returns the auditable facts
+  (`delegation.mechanism: 'dynamic-agent-preset'`, `delegation.agentPreset`,
+  `delegation.presetDigest`, `delegation.tools`, `unmappedTools`,
+  `deviations`), so no coordinator has to guess what a child was composed of.
+- Those resolved tools ARE granted: `read` and `read_image` to every role,
+  `web_search` to planner/scout, `bash` to unit_tester,
+  `write`/`edit`/`bash` to coder, and so on. The BROAD baseline (`grep`,
+  `glob`, and the other tools outside a role's declared set) stays locked
+  unless a fresh, run-bound confinement attestation proves write scope, read
+  scope, and shell egress are enforced; DSH does not expose that preventive
+  per-child seam to this preset, so this deployment records the probe
+  unattested. `autoresearch_capability_probe` records coordinator-adapter
+  diagnostics only and cannot unlock that broader set; read the per-role truth
+  with `autoresearch_get_role_profile` rather than relying on this summary.
+- The child preset mounts shipped DSH tool rows with per-tool switches (for a
+  read-only role, the filesystem row has `write`/`edit` off). Where a shipped
+  row registers a whole tool group, asking for one member mounts the group and
+  the widening is reported as a `deviations` entry instead of being silently
+  described as the declared set.
 - The path/operation guard is a post-attempt mutation audit. It fails an
   attempt that changed protected or out-of-scope files without a matching
   coordinator approval token, but it is not a read or egress sandbox. A role
@@ -342,7 +361,10 @@ hand-writes the plan.
    - Copy the incumbent plan → `pass_NN/A.md`.
    - `research_critic` critiques the plan as a plan (purpose per node, scope
      and length, mechanical acceptance/tests, dependency logic, budgets,
-     feasibility, panel fit) → `pass_NN/critic.md`.
+     feasibility, panel fit). It also checks that any user-agreed presentation
+     format or example is preserved as a short output-specific note in the
+     relevant `expectedOutcome`, without inventing a project-wide style or
+     serializing independent nodes solely for formatting → `pass_NN/critic.md`.
    - `research_planner` produces plan B (a revision that addresses the
      critique) → `pass_NN/B.md`.
    - `research_synthesizer` merges A + B → `pass_NN/AB.md`.
@@ -385,6 +407,13 @@ hand-writes the plan.
 
 ## Phase 2 — Sequential execution (active-coordinator model)
 
+0. **Prove the LaTeX style BEFORE any content node.** For a TeX project, run
+   `autoresearch_tex_style_check(projectId)` once, immediately after plan
+   approval. If it returns blockers, STOP: call `ask_user_question` with the
+   named missing package/class/font/toolchain/template error and fix the
+   style/environment WITH THE USER; do not dispatch content nodes and do not
+   work around a style that does not build. This is the only compile before the
+   end of the project — content nodes are not compiled individually.
 1. `create_goal` (objective = the project; round cap = node count + 2). The
    goal tracks lifecycle/status only — never per-node checkpoints.
 2. Once per active turn, deterministically recompute the ready set:
@@ -393,7 +422,11 @@ hand-writes the plan.
    all `done` per the state journal, identical on every replay.
 3. For each ready node, while the turn is active:
    a. Fresh context intake: `linear_get_node_context` (Linear-backed nodes) —
-      keep the returned `contextDigest`.
+      keep the returned `contextDigest`. When the node's `expectedOutcome`
+      carries a user-agreed presentation example, keep that short note visible
+      in the existing context objective/remaining work during normal context
+      updates; do not create a second style block or treat the issue description
+      as contract authority.
    b. Claim: `autoresearch_node_transition` (`claim`, with the
       `contextDigest`) → `linear_project_node` projects In Progress through
       the WAL/outbox.
@@ -404,10 +437,15 @@ hand-writes the plan.
    d. The FULL per-node AutoReason loop (section below).
    e. `autoresearch_record_acceptance` (mechanical receipt: every criterion
       accounted for, waivers need a recorded user decision, non-vacuity
-      categories with counts/bytes/SHA-256, strict TeX for tex nodes).
-   f. `autoresearch_finalize_run` (rejects contract-bound runs without a
+      categories with counts/bytes/SHA-256; content TeX nodes pass the strict
+      structural/project-context check — only the assembly merge and the final
+      integration master compile; content nodes never compile).
+   f. `autoresearch_publish_preflight` for a TeX or `rebuildable` exposure,
+      then `autoresearch_finalize_run` (rejects contract-bound runs without a
       current acceptance receipt bound to the node-contract digest;
-      Linear-backed projects additionally require the fresh `contextDigest`).
+      Linear-backed projects additionally require the fresh `contextDigest`;
+      the integration input digest is read from the journal the preflight
+      persisted — never hand-carried from an earlier tool output).
    g. `autoresearch_redact_check` → posting intent.
    **Execution-spec guard:** every role task and every coordinator acceptance
    check MUST include and be derived from the matching immutable `plan.json`
@@ -434,13 +472,17 @@ hand-writes the plan.
    Feedback reaches the critic and judges exactly once.
 6. **Finalization is receipt-driven, in this order:** post the final with
    `linear_create_comment` only when `state.json.finalCommentId` is empty, then
-   immediately record its returned id; transition Linear to the configured
-   final state and immediately record `linearState`; call
-   `autoresearch_finalize_run`; only after it succeeds mark the node `done`,
-   `runStatus: complete`, and `currentStep: complete`. On crash-retry, reconcile
-   the recorded comment id, Linear state, and run status before replaying the
-   next missing side effect — never double-post or mark a node done before the
-   run is complete.
+   immediately record its returned id; once acceptance is recorded — and, for
+   a TeX or `rebuildable` exposure, `autoresearch_publish_preflight` reports
+   no violations — call `autoresearch_close_node` ONCE with the done-state
+   context and evidence (it updates the done context, posts the idempotent
+   close comment, marks the journal node `complete`, projects the issue to
+   `Done`, and posts the project-republished evidence event); then call
+   `autoresearch_finalize_run`, which publishes the deliverables and syncs the
+   journal after the publish succeeds. On crash-retry, reconcile the recorded
+   comment id, Linear state, and run status before replaying the next missing
+   side effect — never double-post; every close-out step and finalize are
+   idempotent, so replay only the step that is missing.
 
 ## The per-node AutoReason loop
 
@@ -516,12 +558,15 @@ Do not spawn any role until the user confirms.
 Before role work, call `autoresearch_node_transition` with `claim` and a
 lease/run reference (plus the fresh `contextDigest`), then call
 `linear_project_node` with the same focused node and the team-scoped In
-Progress state. On successful finalization, persist `complete` locally first,
-then project `done`; on retryable failure, persist `retry` or `hold` locally
+Progress state. When the node's acceptance is recorded (and a TeX or
+`rebuildable` exposure is preflight-clean), call `autoresearch_close_node` once
+with the done-state context and evidence: it persists the local completion and
+projects the done state through the same WAL/outbox, in the one order that
+cannot mark a node done remotely before its local acceptance, artifact and
+ledger receipts are durable; `autoresearch_finalize_run` then publishes and
+merges the journal. On retryable failure, persist `retry` or `hold` locally
 with structured `causalHolds`, then project the matching Linear state/hold.
-Run `linear_sync_reconcile` after any remote error and before resuming. Never
-mark a node done remotely before its local acceptance, artifact, ledger, and
-finalize receipts are durable.
+Run `linear_sync_reconcile` after any remote error and before resuming.
 
 ### Final reporting
 
@@ -545,10 +590,14 @@ finalize receipts are durable.
 4. Before each role, construct a stable `logicalGroupKey` from run/step/pass,
    role, packet hash, contract digest, and selected route. Call
    `autoresearch_spawn_role(role, task)` for the profile-aware spawn
-   plan/audit — it returns the recommended `autoresearch_run_role` call and
-   does not spawn — then call `autoresearch_run_role` exactly once. The
-   runner owns fresh spawn, the role's tool ceiling/persona, same-route
-   bounded retry, complete attempt persistence, cancellation, and disposal.
+   plan/audit — it reports the child-composition mechanism, persona source,
+   and tool set that dispatch will use, and does not spawn — then call
+   `autoresearch_run_role` exactly once. The runner owns the dispatch-scoped
+   child Agent Preset (resolved role persona + resolved tool set), the
+   activation, same-route bounded retry, complete attempt persistence,
+   cancellation, and disposal. A truncated (`max-tokens`) response is retried
+   as a FRESH child with a continuation-style instruction on the next attempt:
+   the 0.2.1 activation exposes no live child to continue.
    It returns a bounded preview plus `outputRef {path, hash, length,
    complete}`; the coordinator must verify `outputRef.complete === true` and
    promote it with `autoresearch_promote_artifact` (hash-checked,
@@ -638,10 +687,12 @@ image-capable model in the deployment config, then re-run
    `integration.ready`.
 2. **Preflight.** `autoresearch_integration_preflight(projectId, nodeStates,
    findings)` computes the integration input digest over the project contract
-   and every current node contract/output/acceptance hash and classifies
-   findings: editorial (stays local), substantive/conflict (reopen the owning
-   node), scope (block for user review). Any revised node input invalidates an
-   older draft even when the plan revision is unchanged.
+   and every current node contract/output/acceptance hash, persists it as
+   `state.json` `integration.inputDigest`, and classifies findings: editorial
+   (stays local), substantive/conflict (reopen the owning node), scope (block
+   for user review). Any revised node input invalidates an older draft even
+   when the plan revision is unchanged. `autoresearch_finalize_run` reads the
+   persisted digest; never type or copy it from an earlier tool output.
 3. **Revision routing.** For a substantive/conflict finding:
    `autoresearch_revision_request` creates one idempotent request file and
    returns the marker
@@ -677,16 +728,24 @@ image-capable model in the deployment config, then re-run
    `autoresearch_tex_final_check` runs strict TeX verification: citation keys
    resolve, labels unique, no forbidden paths, missing graphics fail,
    texcount enforces the project word budget, a strict latexmk build passes,
-   `.fls` inputs stay workspace-local, and hashes are recorded. Re-run
+   `.fls` inputs resolve either workspace-locally or under the installed
+   TeX's trusted system roots, and hashes are recorded. It is
+   VERIFICATION-ONLY: it builds in owned scratch and does not materialize
+   `final.pdf`. Run `autoresearch_render_preview` when the exposure needs the
+   built PDF — it builds and materializes it on demand; a coordinator that
+   skips it gets an acceptance receipt with no `finalBuild` PDF and a
+   fail-closed finalize that names the recovery step. Re-run
    `autoresearch_render_preview` once more and confirm the final page count is
    within budget and no page-limit/formatting defect remains.
 6. **Project acceptance.** Record the integration node acceptance receipt
    (project criteria PASS or explicitly WAIVED) with
-   `autoresearch_record_acceptance`, then finalize. **The project final is
-   posted as a comment on the integration node's Linear issue** (settled
-   policy: no project-update mutation exists). Then mark the integration
-   node `done` with its `finalCommentId`, `checkpoint` receipts, and
-   complete the goal (`update_goal complete`) — all while the coordinator
+   `autoresearch_record_acceptance`; run `autoresearch_publish_preflight`
+   until it reports no violations; **post the project final as a comment on
+   the integration node's Linear issue** (settled policy: no project-update
+   mutation exists); complete the node with one `autoresearch_close_node` call
+   (done context + project-republished evidence); then
+   `autoresearch_finalize_run` performs the project publish and journal sync.
+   Complete the goal (`update_goal complete`) — all while the coordinator
    turn is active.
 
 ## TeX acceptance rules (nodes and integration)
@@ -696,16 +755,53 @@ image-capable model in the deployment config, then re-run
   contribution ledger) idempotently. Every plan criterion is
   PASS/FAIL/WAIVED/NOT_APPLICABLE; waivers need a recorded user decision,
   rationale, scope, and plan revision.
-- TeX nodes run strict validation at node acceptance, not only at
-  integration: comment-aware static rules + `latexmk -pdf
+- **Project file model.** Expose as many master `.tex` deliverables as the
+  project genuinely needs (main, appendix, supplement, separate documents) with
+  no cap — but each path exactly once: duplicate deliverables and a diagnostic
+  destination that collides with an exposed path are refused. Companions are
+  exact paths, and node artifacts are SECTIONS of the masters. Plan one
+  assembly node per assembled master document (assembly and integration are the
+  only compiling kinds), so each assembled master is compiled once at that
+  node's acceptance; content nodes must not declare a whole document as their
+  artifact. Additional `.tex` deliverables (a published source bundle, appendix
+  sources) are tracked and closure-verified at publish instead of compiled per
+  node. References resolve from the node run
+  dir → sibling node run dirs → workspace root, with differing copies a named
+  conflict; compiles run in a scratch overlay and never mirror a tree into the
+  run directory. `autoresearch_project_status(projectId).sources` is the single
+  tracked inventory of masters/templates/sections and their hashes.
+- **Content nodes are not compiled.** Missing/conflicting `\input`/graphics
+  fail at the node; bibliography availability and cross-reference/label
+  resolution remain project/final checks (a section may reference material a
+  later node supplies). `autoresearch_record_acceptance` for a
+  content TeX node runs the comment-aware structural rules plus project-context
+  resolution (missing/conflicting inputs, graphics, bibliography, labels fail
+  there — not at integration) and records `verificationBuild: null`. The ONE
+  compile happens for the `assembly`/`integration` master: `latexmk -pdf
   -interaction=nonstopmode -halt-on-error -file-line-error -recorder`, never
-  `-f`, never `-jobname`, with `SOURCE_DATE_EPOCH` pinned to the plan
-  approval instant. A nonzero compiler exit cannot pass. Build-failure
-  evidence records first error, line context, tail, command, and cleanup
-  state.
-- The scanner-derived declared needs are the source of truth; a hand-filled
-  declared-list mismatch is a recorded non-blocking drift warning, not a
-  failure.
+  `-f`, never `-jobname`, with `SOURCE_DATE_EPOCH` pinned to the plan approval
+  instant. A nonzero compiler exit cannot pass; a clean-slate first build that
+  exits 12 on bibtex-vs-stub-aux churn is retried once and recorded as
+  `retriedExitCodes`, while a second nonzero exit still fails. Use
+  `autoresearch_tex_check` for an explicit intermediate compile when a
+  coordinator needs one; style/formatting is fixed in one end-of-project pass.
+- **Style is proven first.** `autoresearch_tex_style_check(projectId)` compiles
+  the declared template(s) or declared packages before content work starts; on
+  failure the coordinator asks the user to fix the style/environment first.
+- **The receipt binds to the artifact you accepted, not to the verifier's
+  build.** `finalBuild` records the run-directory source/fls/pdf the
+  coordinator verified; the acceptance tool's own check build runs in owned
+  scratch and records separately as `verificationBuild`. The two legitimately
+  differ (different `SOURCE_DATE_EPOCH`); never substitute one for the other,
+  and treat `finalBuild` as the hash authority for the published artifact.
+  A `rebuildable` project that exposes a PDF needs `final.pdf` materialized in
+  the run directory BEFORE acceptance (`autoresearch_render_preview` builds it
+  on demand, as does the coordinator's own strict build); verification tools
+  never write it.
+- The scanner-derived declared needs are the source of truth. When the node
+  contract declares no needs, the derived list is recorded once with no
+  per-item drift warnings; when a previously non-empty declared list changes,
+  the mismatch is a recorded non-blocking drift warning, not a failure.
 - `node-output.json`: each top-level TeX section becomes a contribution unit
   with a slug `id`; cross-node contribution ids are `<nodeId>:<unitId>` —
   what `integration-coverage.json` (`sourceContributionIds`,
@@ -788,6 +884,80 @@ source bundle, or nothing at all.
   start/finalize/recovery boundaries, is owner- and confinement-checked, and
   never sweeps an unrelated path.
 
+## Publish preflight and close-out
+
+- **Run the preflight before finalize.** For any project that exposes a TeX
+  source or sets `projectContract.rebuildable: true`, call
+  `autoresearch_publish_preflight(projectId, runDir?)` after
+  `autoresearch_record_acceptance` and before `autoresearch_finalize_run`. It
+  runs the SAME pre-publication computation finalize runs, read-only (no
+  journal, state, acceptance, artifact, or Linear mutation), and returns every
+  current violation at once as `violations[]` — stable `rule`, offending
+  `path`, `message`, and the exact `fix` — together with the `trustedRoots`
+  in force, the proposed `entries[]`, the `scannedRoots` used for collision
+  checks, and the acceptance/context facts. Fix all of them, then finalize
+  once. Do not discover closure rules by retrying finalize, and do not change
+  state to probe the gate: the preflight is read-only diagnosis, while
+  `autoresearch_finalize_run` remains the enforcing gate and re-runs the same
+  computation before writing anything.
+- **Closure rules the preflight enforces:**
+  - **Active LaTeX only.** The closure scans active LaTeX only: `%` comments
+    and `verbatim`/`\verb` spans are removed before extraction, so a
+    redline's `% [REDLINE:REMOVED]` quoted lines need no editing — even when
+    they quote an `\includegraphics` that no longer exists — while a graphic
+    or input in live source must still resolve.
+  - **`./` is normalized on both sides.** `./figures/x.png` and
+    `figures/x.png` name the same file.
+  - **Source support is never optional.** An exposed TeX master's local
+    `\input`/`\include` closure and `\includegraphics` files must exist, and
+    every `\ref`/`\eqref` must resolve to a `\label` in that closure; a
+    missing input, graphic, or label fails publication even when
+    `rebuildable` is false.
+  - **Binary companions are publishable.** Every closure file — including a
+    workspace-local `.fls` input that happens to be binary, such as a
+    generated font cache — is hashed over its raw bytes, so a legitimate
+    binary dependency is not a publication blocker; the strict UTF-8 check
+    applies only where content is scanned, and a hash refusal names the class
+    (missing / unreadable / too large).
+  - **Trusted roots are the installed TeX's, and they are returned.** The
+    checker derives the system TeX roots on this machine (`kpsewhich
+    -var-value` for `TEXMFDIST`, `TEXMFVAR`, `TEXMFLOCAL`, `TEXMFSYSCONFIG`,
+    `TEXMFSYSVAR`) and reports them. Absolute `.fls` inputs must sit under
+    them. User trees (`$HOME/texmf`, `~/.texlive*/texmf-var`) are rejected as
+    machine-local state: a package that needs them cannot rebuild from its
+    published folder anywhere else. Remedy: ship a text companion that maps
+    the name to a system font (for example a `.map` for `\pdfmapfile`), or
+    install the file into the system TeX distribution — never depend on your
+    own user-tree or font-cache state.
+  - **Collisions are reported, not guessed.** Same-relative-path collisions
+    are checked only against the reported `scannedRoots` (the publishing run,
+    the journal's node run directories, and the workspace root); destination
+    occupancy is checked against `outputs/<projectId>/`. Each colliding path
+    names the required action. There is no silent broad scan.
+- **The integration digest is persisted, not hand-carried.**
+  `autoresearch_integration_preflight` persists `integration.inputDigest` to
+  `state.json`; `autoresearch_finalize_run` reads the persisted value when its
+  argument is omitted and fails closed when a supplied value disagrees. Never
+  type, copy, or remember a 64-hex digest from a previous tool output.
+- **One close-out call.** Once acceptance is recorded (and a TeX or
+  `rebuildable` exposure is preflight-clean), `autoresearch_close_node`
+  replaces the six-step Linear close-out choreography: pass the done-state
+  `doneContext` object and the project-republished `evidence`; one call does
+  the fresh context read, the done-context update (bounded CAS retry on a
+  fresh digest each attempt), the idempotent close comment, the
+  `node_transition` completion, the issue state `Done` (by id or resolved
+  name), the project-republished evidence event, and the journal completion,
+  returning one consolidated receipt (`steps[]`, ids, digests, and either the
+  Linear ids or `linear: 'not-bound'`). A failed Linear step must NOT mark the
+  node done; the result names the steps already applied and the retry
+  instruction, and every step is idempotent so re-calling converges. Do not
+  perform the close-out by hand — no separate context update, close comment,
+  state change, evidence event, or `node_transition complete` for a
+  Linear-backed node. `autoresearch_close_node` does not publish:
+  `autoresearch_finalize_run` still performs the project publish and the
+  post-publish journal sync, and posting the node's final deliverable remains
+  the existing `final.md`/`outputs` protocol.
+
 ## User feedback lifecycle (reopen → repair → reintegrate → republish)
 
 A completed project can be reopened from user feedback, repaired at the
@@ -838,9 +1008,9 @@ until a replacement publication succeeds.
 5. **Last-known-good.** `autoresearch_finalize_run` on a successful
    integration publish records `state.integration.lastKnownGood = {
    manifestDigest (sha256 of the published MANIFEST.json bytes), inputDigest
-   (nullable, from the optional integrationInputDigest argument), publishedAt,
-   runId }`. A failed close/republish leaves LKG and the old publication
-   intact.
+   (the digest the integration preflight persisted; a supplied
+   `integrationInputDigest` must agree with it), publishedAt, runId }`. A
+   failed close/republish leaves LKG and the old publication intact.
 
 ## Byte-accurate document assembly (assembly nodes)
 
@@ -924,15 +1094,16 @@ Never re-derive a ready set from Linear alone.
 - Comment cursor: repulling the same page twice appends nothing new.
 - Weak evidence: keep "Things Not Found"; do not invent sources.
 
-## Tool reference (62 tools — the complete surface)
+## Tool reference (65 tools — the complete surface)
 
 Only these names exist; do not invent or rename tools.
 
-`autoresearch_*` (38):
+`autoresearch_*` (40):
 
 - Run lifecycle: `autoresearch_init_run`, `autoresearch_checkpoint`,
   `autoresearch_validate_resume`, `autoresearch_regenerate_checklist`,
-  `autoresearch_status`, `autoresearch_finalize_run`.
+  `autoresearch_status`, `autoresearch_finalize_run`,
+  `autoresearch_close_node`.
 - Roles: `autoresearch_spawn_role`, `autoresearch_run_role`,
   `autoresearch_promote_artifact`, `autoresearch_publish_accepted`,
   `autoresearch_list_role_profiles`, `autoresearch_get_role_profile`,
@@ -947,8 +1118,10 @@ Only these names exist; do not invent or rename tools.
   `autoresearch_project_status`, `autoresearch_revision_request`,
   `autoresearch_integration_preflight`.
 - Acceptance/TeX/publish: `autoresearch_record_acceptance`,
-  `autoresearch_tex_check`, `autoresearch_tex_final_check`,
-  `autoresearch_coverage_validate`, `autoresearch_render_preview`.
+  `autoresearch_tex_check`, `autoresearch_tex_style_check`,
+  `autoresearch_tex_final_check`,
+  `autoresearch_coverage_validate`, `autoresearch_render_preview`,
+  `autoresearch_publish_preflight`.
 - Feedback: `autoresearch_submit_feedback`,
   `autoresearch_record_feedback_triage`, `autoresearch_close_feedback`.
 - Preflight/probes: `autoresearch_dependency_check`,

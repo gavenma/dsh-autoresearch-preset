@@ -129,7 +129,8 @@ assert.throws(() => core.makeMutationGate({ fs: makeFakeFs('.'), baseDir: '.' })
     const text = await fs.readFile(path.join(root, file), 'utf8')
     for (const match of text.matchAll(/\btool\('([a-z0-9_]+)'/g)) registered.push(match[1])
   }
-  assert.equal(registered.length, 62, 'the preset registers exactly 62 tools')
+  // The exact count is owned by the core's TOOL_PARAMETER_DEFINITIONS (parallel
+  // workstreams add tools); the two set comparisons below are the invariant.
   const missing = registered.filter((name) => generated[name] === undefined)
   assert.deepEqual(missing, [], 'every registered tool must have a generated parameter schema')
   const unused = Object.keys(generated).filter((name) => !registered.includes(name))
@@ -244,13 +245,51 @@ assert.throws(() => core.makeMutationGate({ fs: makeFakeFs('.'), baseDir: '.' })
 }
 
 // The mutation gate is shared, not re-implemented per facet: both facets must
-// build it from the core so the two can never drift apart.
+// build it from the core so the two can never drift apart, and both must hand
+// the policy service over as a getter — a service captured at apply time can be
+// undefined, and `makeMutationGate` treats a missing service as "no fence".
 {
   for (const file of ['src/research-orchestrator.mjs', 'src/linear.mjs']) {
     const text = await fs.readFile(path.join(root, file), 'utf8')
-    assert.match(text, /makeMutationGate\(\{ fs, sandboxPolicy, pathutil, baseDir, exec \}\)/, file + ': must build the shared gate')
+    assert.match(text, /makeMutationGate\(\{ fs, sandboxPolicy: \(\) => ctx\.get\('sandboxPolicy'\), pathutil, baseDir, exec \}\)/, file + ': must build the shared gate from a live policy getter')
     assert.doesNotMatch(text, /const sandboxFor = \(\) =>/, file + ': the hand-rolled per-facet gate must be gone')
   }
+}
+
+// The gate reads the policy through the getter at each use. A function passed
+// where a service is expected used to make `sandboxFor()` report "no policy",
+// i.e. fail OPEN — the exact silent downgrade this seam exists to prevent.
+{
+  const getterGate = core.makeMutationGate({
+    fs: makeFakeFs(workspace),
+    sandboxPolicy: () => ({ resolve: () => ({ mode: 'read-only', workspaceRoot: workspace }) }),
+    pathutil: { normalize: (p) => path.normalize(String(p)), resolve: (a, b) => path.resolve(a, b) },
+    baseDir: workspace,
+    exec: undefined,
+  })
+  await assert.rejects(
+    () => getterGate(path.join(workspace, '.research-agent', 'blocked')),
+    /read-only/,
+    'a policy reached through a getter must still deny a mutation',
+  )
+
+  // Late arrival: undefined at construction, a service at use. Capturing the
+  // service once is what failed open; the gate must see the live one.
+  let late
+  const lateGate = core.makeMutationGate({
+    fs: makeFakeFs(workspace),
+    sandboxPolicy: () => late,
+    pathutil: { normalize: (p) => path.normalize(String(p)), resolve: (a, b) => path.resolve(a, b) },
+    baseDir: workspace,
+    exec: undefined,
+  })
+  assert.equal(await lateGate('relative/child'), path.join(workspace, 'relative', 'child'), 'with no policy service the gate reports the unwrapped posture')
+  late = { resolve: () => ({ mode: 'read-only', workspaceRoot: workspace }) }
+  await assert.rejects(
+    () => lateGate(path.join(workspace, '.research-agent', 'blocked')),
+    /read-only/,
+    'a policy that arrives after construction must be honoured, not pinned as absent',
+  )
 }
 
 await fs.rm(workspace, { recursive: true, force: true })

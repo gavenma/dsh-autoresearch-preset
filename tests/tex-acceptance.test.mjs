@@ -112,11 +112,22 @@ const cleanupSubprocess = {
     return { done, collected: { stdout: { readFrom: async () => ({ text: '' }) }, stderr: { readFrom: async () => ({ text: '' }) } } }
   },
 }
+// A verification build is PURE: neither log/.fls nor the PDF land in the
+// source directory (issue §6 — only the preview renderer opts in explicitly).
 const cleanupBuild = await lib.helpers.strictTexBuild(cleanupFops, cleanupSubprocess, cleanupDir, cleanupDir, 'final.tex')
 assert.equal(cleanupBuild.clean, true)
 assert.equal(cleanupBuild.pdfExists, true)
 assert.equal(cleanupBuild.scratchCleaned, true)
+assert.deepEqual(cleanupBuild.retriedExitCodes, [], 'a clean build records no retry')
+assert.equal(cleanupBuild.materializedPdf, false, 'a verification build does not materialize the PDF by default')
 assert.equal(await fs.access(path.join(cleanupDir, '.autoresearch-compiler')).then(() => true).catch(() => false), false)
+for (const artifact of ['final.pdf', 'final.log', 'final.fls']) {
+  assert.equal(await fs.access(path.join(cleanupDir, artifact)).then(() => true).catch(() => false), false, 'a verification build must not write ' + artifact + ' into the source directory')
+}
+// The explicit caller that needs the built PDF (the preview renderer) asks.
+const materializedBuild = await lib.helpers.strictTexBuild(cleanupFops, cleanupSubprocess, cleanupDir, cleanupDir, 'final.tex', { materializePdf: true })
+assert.equal(materializedBuild.clean, true)
+assert.equal(materializedBuild.materializedPdf, true)
 assert.equal(await fs.readFile(path.join(cleanupDir, 'final.pdf'), 'utf8'), '%PDF')
 assert.equal(await fs.access(path.join(cleanupDir, 'final.log')).then(() => true).catch(() => false), false)
 assert.equal(await fs.access(path.join(cleanupDir, 'final.fls')).then(() => true).catch(() => false), false)
@@ -265,15 +276,27 @@ const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } 
 // ══════════════════════════════════════════════════════════════════════════
 {
   const text = '\\documentclass{article}\n\\usepackage{amsmath}\n\\newcommand{\\R}{\\mathbb{R}}\n\\input{sec}\n\\begin{document}\n\\R\n\\end{document}\n'
+  // A NON-EMPTY declared category still drifts (both directions).
   const declared = { packages: ['otherpkg'], macros: [], inputs: [], graphics: [], bibliographies: [] }
   const result = core.validateTexOutput(text, { texMode: 'standalone', declared })
   assert.equal(result.ok, true, 'drift must not fail acceptance: ' + JSON.stringify(result.errors))
-  assert.ok(result.warnings.length >= 3, 'expected drift warnings for amsmath, sec, and unused otherpkg: ' + JSON.stringify(result.warnings))
+  assert.equal(result.warnings.length, 2, 'only the declared package category drifts; the empty categories stay quiet: ' + JSON.stringify(result.warnings))
   assert.ok(result.warnings.some((w) => w.includes('amsmath')), 'used-but-not-declared package must be warned')
-  assert.ok(result.warnings.some((w) => w.includes('sec')), 'used-but-not-declared input must be warned')
   assert.ok(result.warnings.some((w) => w.includes('otherpkg')), 'declared-but-unused package must be warned')
   assert.ok(result.warnings.every((w) => w.includes('drift')), 'drift warnings must be labeled: ' + JSON.stringify(result.warnings))
+  assert.ok(!result.warnings.some((w) => w.includes('"sec"')), 'an empty declared category is not drift noise: ' + JSON.stringify(result.warnings))
   assert.deepEqual(result.used.packages, ['amsmath'])
+
+  // An EMPTY contract declared list produces no per-item warnings: the scan is
+  // recorded once as derived declared instead (issue §10.2).
+  const quiet = core.validateTexOutput(text, { texMode: 'standalone', declared: {} })
+  assert.equal(quiet.ok, true)
+  assert.deepEqual(quiet.warnings, [], 'empty declared list must not emit per-item drift noise')
+  assert.deepEqual(quiet.used.packages, ['amsmath'])
+  assert.deepEqual(quiet.used.macros, ['R'])
+  assert.deepEqual(quiet.used.inputs, ['sec'])
+  const quietContract = core.validateTexOutput(text, { texMode: 'standalone', declared: { packages: [], macros: [], inputs: [], graphics: [], bibliographies: [] } })
+  assert.deepEqual(quietContract.warnings, [], 'explicitly empty declared lists also stay quiet')
 
   // Hard errors still fail closed.
   assert.equal(core.validateTexOutput('\\write18{rm -rf /}\n', { texMode: 'standalone', declared: {} }).ok, false, 'shell escape (\\write18) must remain a hard error')
@@ -391,13 +414,13 @@ const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } 
   await fs.writeFile(join('outside.tex'), 'must not resolve\n')
   const escaped = await lib.helpers.resolveTexInputs(svc, dir, 'escape.tex')
   assert.equal(escaped.files.length, 0)
-  assert.ok(escaped.unresolved.some((item) => item.includes('escapes run directory')))
+  assert.ok(escaped.unresolved.some((item) => item.includes('escapes the project roots')))
 
   await fs.writeFile(join('unsafe-paths.tex'), '\\input{/etc/passwd}\n\\input{C:\\secrets\\paper}\n')
   const unsafePaths = await lib.helpers.resolveTexInputs(svc, dir, 'unsafe-paths.tex')
   assert.equal(unsafePaths.files.length, 0)
   assert.equal(unsafePaths.unresolved.length, 2)
-  assert.ok(unsafePaths.unresolved.every((item) => item.includes('escapes run directory')))
+  assert.ok(unsafePaths.unresolved.every((item) => item.includes('escapes the project roots')))
 
   const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-tex-external-'))
   await fs.writeFile(path.join(externalDir, 'secret.tex'), 'external content\n')
@@ -511,7 +534,7 @@ assert.equal(guardRecord.staticOk, false)
 assert.ok(guardRecord.errors[0].includes('texMode: standalone'), 'guardrail must name the fix: ' + JSON.stringify(guardRecord.errors))
 assert.ok(guardRecord.errors[0].includes('fragment'), JSON.stringify(guardRecord.errors))
 
-// ── 8e. record_acceptance success: standalone + real build + drift warns ─
+// ── 8e. record_acceptance success: standalone + real build, no drift noise ─
 {
   const assemblyText = '\\documentclass{article}\n\\usepackage{amsmath,amssymb}\n\\newcommand{\\R}{\\mathbb{R}}\n\\begin{document}\nThe reals are $\\R$ and $x^2$ is quadratic.\n\\end{document}\n'
   await fs.writeFile(path.join(assemblyRunDirAbs, 'output.tex'), assemblyText)
@@ -524,9 +547,14 @@ assert.ok(guardRecord.errors[0].includes('fragment'), JSON.stringify(guardRecord
   assert.ok(Array.isArray(result.receipt.derivedDeclared?.packages), 'receipt must carry derivedDeclared')
   assert.ok(result.receipt.derivedDeclared.packages.includes('amsmath'), JSON.stringify(result.receipt.derivedDeclared))
   assert.ok(result.receipt.derivedDeclared.macros.includes('R'), JSON.stringify(result.receipt.derivedDeclared))
-  assert.ok(result.receipt.warnings.length >= 2, 'receipt must record drift warnings: ' + JSON.stringify(result.receipt.warnings))
+  assert.deepEqual(result.receipt.warnings, [], 'an empty contract declared list records the derived list once and emits no per-item drift noise (issue §10.2)')
+  assert.deepEqual(result.receipt.finalBuild, null, 'the node run has no coordinator final.tex/final.pdf to bind')
+  assert.ok(result.receipt.verificationBuild, 'the acceptance tool records its own scratch build separately')
+  assert.equal(result.receipt.verificationBuild.exitCode, 0)
+  assert.equal(result.receipt.verificationBuild.pdfHash, result.receipt.tex.pdfHash, 'verificationBuild binds the tool build output')
   const onDisk = JSON.parse(await fs.readFile(path.join(assemblyRunDirAbs, 'acceptance.json'), 'utf8'))
   assert.ok(onDisk.derivedDeclared && Array.isArray(onDisk.warnings), 'acceptance.json must persist derivedDeclared + warnings')
+  assert.deepEqual(onDisk, result.receipt, 'the returned receipt is the complete persisted record')
 }
 
 // ── 8f. record_acceptance success: markdown node (no TeX) ────────────────

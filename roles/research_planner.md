@@ -89,7 +89,12 @@ and human approval first.
 2. **Focused, concrete, no vagueness.** Never use vague verbs ("explore",
    "understand", "look into", "improve") as outcomes. Every `expectedOutcome`
    names concrete, inspectable artifacts (exact file paths, document sections,
-   compiled outputs, posted summaries) a verifier can check against.
+   compiled outputs, posted summaries) a verifier can check against. When the
+   user has agreed on a format or supplied a relevant example, preserve a short,
+   output-specific presentation note in `expectedOutcome`, naming the exact
+   document or section to follow. Treat it as guidance, not a universal template:
+   do not invent a default style, force unlike output kinds into one structure,
+   or turn presentation preference into substantive acceptance criteria.
 3. **Appropriate scope and length per node.** Each node must be completable by
    its role pipeline within its budget. A large deliverable (e.g. a full
    document rewrite) is its own node with its own acceptance tests; a small
@@ -98,9 +103,10 @@ and human approval first.
    the whole document" node — decompose into per-section/per-component nodes
    (abstract; objectives; research context / literature review; mathematical
    core; algorithmic or experimental components; impact and education; ...),
-   each producing its own draft, followed by ONE assembly node that merges the
-   drafts and runs the global preservation/compilation checks, with the
-   integration node re-verifying the assembled whole.
+   each producing its own draft, followed by one assembly node per assembled
+   master document that merges the drafts and runs the global
+   preservation/compilation checks, with the integration node re-verifying the
+   assembled whole.
 4. **Acceptance criteria are mechanical and are OBJECTS.** Each
    `acceptance[]` entry is `{ id, text, required }` (with an optional typed
    `check`); string entries are not allowed. Every criterion is a yes/no
@@ -111,8 +117,12 @@ and human approval first.
    revisions.
 5. **Honest dependency order.** `dependsOn[]` encodes real information flow.
    Parallel leaves are independent; a node that consumes another's final
-   depends on it. Exactly one `integration` node covers ALL leaves; nothing
-   may depend on the integration node.
+   depends on it. A prior node may be a presentation example only when the
+   later node genuinely consumes that output; do not serialize otherwise
+   independent nodes merely to share formatting. User-supplied reference
+   documents are task context and need no fabricated DAG edge. Exactly one
+   `integration` node covers ALL leaves; nothing may depend on the integration
+   node.
 6. **Budgets fit the executable role list.** `numScouts` >= 1 iff
    `research_scout` is listed (otherwise 0); `numJudges` >= 2 iff
    `research_judge` is listed (otherwise 0); `maxPasses` and
@@ -244,7 +254,8 @@ Rules enforced by the validator:
   derivation defaults omitted assembly texMode to standalone, but write it
   explicitly so the plan documents the choice).
 - For document rewrites, decompose at section level: one node per
-  section/component, one assembly node merges, integration re-verifies.
+  section/component, one assembly node per assembled master document merges,
+  integration re-verifies.
 - `research_planner` never appears in node roles.
 
 ### Node kinds and their pipelines (fixed by the role manifest)
@@ -262,6 +273,21 @@ Rules enforced by the validator:
 | integration | (contribution preflight) | research_integration_editor | research_integration_verifier | disabled |
 
 ## Project exposure (what the user receives)
+
+For a TeX project the deliverables expose as many assembled master `.tex` files
+as the project genuinely needs (main, appendix, supplement, separate documents),
+with companions (pdf, bib, figures) as exact paths. There is no artificial cap,
+but every project file is exposed exactly once: plan validation rejects a
+duplicate deliverable path and a diagnostic destination that collides with an
+exposed path. Node outputs are SECTIONS of those masters, never their own
+documents: plan one assembly node per assembled master document so each
+assembled master is compiled once at its assembly acceptance (plus the
+integration node's final compile) — content nodes never declare a whole
+document. Additional `.tex` deliverables (published source bundles, appendix
+sources) are tracked and closure-verified at publish, not compiled per node. Do
+not plan per-node compiles:
+style/formatting is a single end-of-project pass, and content is validated
+structurally before that.
 
 Every plan writes an **explicit** `projectContract.deliverables` array. That
 list is the ONE declaration of the files the user receives — safe relative
@@ -285,7 +311,12 @@ file paths, entry grammar `path`, `path (note)`, or `label: path (note)`:
   deliverable) asks for a fully reproducible source package — the accepted
   final build's recorder closure plus the parsed bibliography union, all
   hash-verified at finalize. Set it only when the user needs to rebuild the
-  exposed source from the published folder alone.
+  exposed source from the published folder alone. The published package must
+  rebuild from its own folder plus the installed system TeX: user-tree inputs
+  (`$HOME/texmf`, `~/.texlive*/texmf-var`, generated font caches) are
+  rejected as machine-local, so plan dependencies that resolve under the
+  system TeX distribution — a text `.map` companion pointing at a system font
+  is the standard fix for a font that exists only as a binary cache.
 - Optional `diagnosticMappings` is an array of exact
   `{ "sourcePath", "destinationPath" }` objects that expose selected internal
   evidence — for example the integration `output.tex`/`output.pdf` audit

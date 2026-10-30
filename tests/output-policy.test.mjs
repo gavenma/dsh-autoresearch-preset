@@ -812,7 +812,7 @@ const grfFinalBuild = {
   await write(baseDir, path.join(runRel, 'output.tex'), outputTex)
   await write(projectDir, 'state.json', JSON.stringify({ kind: 'project-state', projectId: 'valbad-proj', marker: 'autoresearch-project:valbad-proj', createdAt: NOW, updatedAt: NOW, project: {}, integrationRevision: 1, nodes: { integration: { status: 'running', issueId: 'VALBAD-INT', identifier: 'VALBAD-INT', url: '', linearState: '', runDir: runRel, runStatus: 'in-progress', currentStep: '', currentPass: 1, hasFinal: false, finalCommentId: '', receipts: [], updatedAt: NOW } }, commentCursors: {}, lastError: '' }, null, 2) + '\n')
   const mount = makeMount(baseDir)
-  await expectFinalizeError(mount, runRel, /the canonical project contract requires an explicit projectContract\.deliverables array/)
+  await expectFinalizeError(mount, runRel, /projectContract\.deliverables must be an explicit array/)
   assert.ok(!await dirExists(path.join(baseDir, 'outputs', 'valbad-proj')), 'rejected contract must not create a folder')
 }
 

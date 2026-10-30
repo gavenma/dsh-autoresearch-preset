@@ -145,6 +145,7 @@ export function receipt({ projectId = 'proj-test', planRevision = 1, nodeId, nod
     outputHash,
     artifact: { path: artifactPath, format: artifactFormat, sha256: outputHash },
     finalBuild,
+    verificationBuild: null,
     artifactFormat,
     issuedAt: NOW,
     issuedBy: 'autoresearch-acceptance',

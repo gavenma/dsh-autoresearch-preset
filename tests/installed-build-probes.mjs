@@ -5,7 +5,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
-const presetRoot = process.argv[2] ?? '/home/gaven/.dsh/.agent-presets/research'
+const presetRoot = process.argv[2] ?? path.join(os.homedir(), '.dsh', '.agent-presets', 'research')
 const manifest = JSON.parse(await fs.readFile(path.join(presetRoot, 'tools', 'build-manifest.json'), 'utf8'))
 async function listFiles(dir, prefix = '') {
   const files = []
@@ -18,8 +18,12 @@ async function listFiles(dir, prefix = '') {
 }
 const installedFiles = await listFiles(presetRoot)
 // The manifest's config slot tracks the public template; the installed preset
-// carries the effective deployment config as config.default.json.
-const declaredFiles = [...Object.keys(manifest.files).map((key) => (key === 'config.example.json' ? 'config.default.json' : key)), 'tools/build-manifest.json', 'install-receipt.json'].sort()
+// carries the effective deployment config as config.default.json, and the
+// generated bundle manifest is installed as the directory's package.json.
+const installedNameFor = (key) => key === 'config.example.json'
+  ? 'config.default.json'
+  : key === 'bundle.package.json' ? 'package.json' : key
+const declaredFiles = [...Object.keys(manifest.files).map(installedNameFor), 'tools/build-manifest.json', 'install-receipt.json'].sort()
 assert.deepEqual(installedFiles, declaredFiles, 'installed preset contains missing or undeclared relic files')
 const subprocess = {
   async resolveExecutable(name) { return name },

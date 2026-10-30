@@ -76,14 +76,17 @@ function textResult(text, stopReason = 'completed', extra = {}) {
 function makeRuns(script, options = {}) {
   let index = 0
   const requests = []
+  const contexts = []
   const disposals = []
-  const startSubagent = async (request) => {
+  // The DSH 0.2.1 activation contract: the seam returns
+  // { childId, result, dispose } — no `id`, no live `localAgent`.
+  const startChild = async (request, context = {}) => {
     requests.push(request)
+    contexts.push(context)
     const step = script[index++] ?? script[script.length - 1]
     if (step?.startError) throw step.startError
     const run = {
-      id: 'child-' + index,
-      localAgent: { options: request.agentOptions ?? {} },
+      childId: 'child-' + index,
       result: step?.result instanceof Promise ? step.result : Promise.resolve(step?.result ?? textResult('ok')),
       async dispose() {
         disposals.push(index)
@@ -92,7 +95,7 @@ function makeRuns(script, options = {}) {
     }
     return run
   }
-  return { startSubagent, requests, disposals, get starts() { return index }, options }
+  return { startChild, requests, contexts, disposals, get starts() { return index }, options }
 }
 
 const runner = makeRoleRunner({
@@ -108,8 +111,6 @@ const base = {
   task: 'write the artifact',
   parent: { id: 'parent' },
   signal: new AbortController().signal,
-  persona: 'role persona',
-  toolFilter: { allow: ['read'] },
   agentOptions: { provider: 'acme', model: 'alpha', maxTokens: 1234 },
   outputMode: 'text',
   logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', nodeId: 'node-1', contractDigest: 'contract-1', pass: 0, step: 'author', role: 'research_author', route: { provider: 'acme', model: 'alpha' } },
@@ -120,87 +121,61 @@ const base = {
   const groupId = runner.logicalId({ ...base.logicalGroupKey, route: { ...base.logicalGroupKey.route, maxTokens: 1234, reasoningEffort: null } })
   const ownerPath = '/run/packets/role-attempts/' + groupId + '/owner.json'
   await fops.writeJson(ownerPath, { kind: 'owner-marker', ownerId: 'foreign-coordinator', logicalGroupId: groupId })
-  await assert.rejects(() => runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('must not spawn') }, maxAttempts: 1 }), /owned by another coordinator/)
+  await assert.rejects(() => runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('must not spawn') }, maxAttempts: 1 }), /owned by another coordinator/)
 }
 
 {
   const fops = makeMemoryFops()
-  const events = []
-  let followups = 0
-  // 0.1.5 Session contract: a `seq` high-water mark plus `snapshotEvents(from)`,
-  // not the removed `session.events` array.
-  const session = {
-    events,
-    get seq() { return events.length },
-    snapshotEvents(fromSeq = 0) { return events.slice(fromSeq) },
-  }
-  const localAgent = {
-    options: { provider: 'acme', model: 'alpha' },
-    session,
-    followup(message) {
-      assert.equal(message.role, 'user')
-      followups += 1
-      events.push(
-        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'continued complete output' }] } } },
-        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
-      )
-    },
-    async whenIdle() {},
-  }
-  const runs = {
-    requests: [],
-    disposals: 0,
-    starts: 0,
-    async startSubagent(request) {
-      this.requests.push(request)
-      this.starts += 1
-      events.push({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'partial output' }] } } })
-      return { id: 'same-child', localAgent, result: Promise.resolve(textResult('partial output', 'max-tokens')), async dispose() { runs.disposals += 1 } }
-    },
-  }
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent.bind(runs), agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, maxAttempts: 1 })
+  // rc.5: an activation exposes no localAgent, so a truncated text run is
+  // retried as a FRESH child with a continuation-style instruction appended to
+  // the next task, bounded by maxAttempts. It is never silently reported as a
+  // same-child continuation.
+  const runs = makeRuns([{ result: textResult('partial output', 'max-tokens') }, { result: textResult('complete output') }])
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, maxAttempts: 2 })
+  assert.equal(runs.starts, 2, 'a max-tokens text run is retried as a fresh child')
   assert.equal(runs.requests[0].agentOptions.reasoningEffort, 'high')
+  assert.equal(runs.requests[1].agentOptions.reasoningEffort, 'high', 'the retry keeps the same route')
+  assert.doesNotMatch(runs.requests[0].prompt[0].text, /reached the output token limit/, 'the first attempt is unmodified')
+  assert.match(runs.requests[1].prompt[0].text, /reached the output token limit/, 'the retry task carries the continuation-style instruction')
   assert.equal(result.outcomeClass, 'success')
-  assert.equal(result.sameChildRetry, true)
-  assert.equal(result.firstStopReason, 'max-tokens')
-  assert.equal(result.output, 'continued co')
-  assert.equal(result.outputRef.complete, true)
-  assert.equal(result.outputRef.length, 25)
-  assert.equal(runs.starts, 1)
-  assert.equal(followups, 1)
-  assert.equal(runs.disposals, 1)
+  assert.equal(result.sameChildRetry, false, 'no same-child continuation exists in rc.5')
+  assert.equal(result.attempts.length, 2)
+  assert.equal(result.attempts[0].outcomeClass, 'max-tokens')
+  assert.equal(result.attempts[0].retryable, true)
+  assert.equal(runs.disposals.length, 2, 'every activation is disposed')
 }
 
 {
   const fops = makeMemoryFops()
-  const events = []
-  const session = {
-    events,
-    get seq() { return events.length },
-    snapshotEvents(fromSeq = 0) { return events.slice(fromSeq) },
-  }
-  const localAgent = {
-    options: { provider: 'acme', model: 'alpha' },
-    session,
-    followup() {
-      events.push({ type: 'turn/end', data: { reason: { kind: 'max-tokens' } } })
-    },
-    async whenIdle() {},
-  }
   const runs = makeRuns([{ result: textResult('partial output', 'max-tokens') }])
-  const startSubagent = async (request) => ({ ...(await runs.startSubagent(request)), localAgent })
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'max-tokens')
   assert.equal(result.outputRef.complete, false)
-  assert.equal(result.sameChildRetry, true)
-  assert.equal(result.output, '')
+  assert.equal(result.sameChildRetry, false)
+  assert.equal(result.output, 'partial outp')
   assert.equal(result.firstOutputPreview, 'partial outp')
 }
 
 {
   const fops = makeMemoryFops()
+  // Structured capture cannot be reconstructed by a retried child, so a schema
+  // run that hits the token ceiling stays terminal (retryable false).
+  const runs = makeRuns([{ result: { output: [], stopReason: 'max-tokens' } }])
+  const result = await runner.runRole({
+    ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 3,
+    outputMode: 'schema',
+    outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false },
+  })
+  assert.equal(result.outcomeClass, 'max-tokens')
+  assert.equal(result.retryable, false)
+  assert.equal(runs.starts, 1, 'a structured max-tokens run is not retried')
+  assert.equal(result.sameChildRetry, false)
+}
+
+{
+  const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('complete output') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1, maxTokens: 200000, resolveModelDefault: async () => 128000 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1, maxTokens: 200000, resolveModelDefault: async () => 128000 })
   assert.equal(result.requestedMaxTokens, 128000)
   assert.equal(result.configuredMaxTokens, 200000)
   assert.equal(result.modelDefaultMaxTokens, 128000)
@@ -211,7 +186,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'provider-error')
   assert.equal(result.attempts.length, 3)
   assert.equal(runs.starts, 3)
@@ -225,13 +200,13 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('complete output') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(result.attempts[0].outcomeClass, 'provider-error')
   assert.equal(result.outputRef.complete, true)
   assert.equal(result.outputPreview, 'complete out')
-  const cached = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('must not spawn') }, maxAttempts: 3 })
+  const cached = await runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('must not spawn') }, maxAttempts: 3 })
   assert.equal(cached.cached, true)
   assert.equal(cached.attempts.length, 2)
 }
@@ -240,7 +215,7 @@ const base = {
   const fops = makeMemoryFops()
   const rejection = new Error('transport unavailable')
   const runs = makeRuns([{ result: Promise.reject(rejection) }, { result: textResult('after retry') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts[0].outcomeClass, 'infrastructure-result')
   assert.equal(result.attempts[0].diagnostic, 'Error: transport unavailable')
@@ -249,7 +224,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ disposeError: new Error('dispose failed'), result: textResult('ok') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.cleanupDegraded, true)
   assert.match(result.cleanupError, /dispose failed/)
@@ -258,7 +233,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([textResult('not JSON', 'error')])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'schema-miss')
   assert.equal(result.attempts.length, 1)
   assert.equal(runs.starts, 1)
@@ -268,7 +243,7 @@ const base = {
   const fops = makeMemoryFops()
   const controller = new AbortController()
   const runs = makeRuns([{ result: textResult('', 'aborted') }])
-  const result = await runner.runRole({ ...base, fops, signal: controller.signal, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, signal: controller.signal, runDir: '/run', startChild: runs.startChild, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'aborted')
   assert.equal(result.attempts.length, 1)
 }
@@ -276,7 +251,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ startError: new Error('start rejected') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'infrastructure-start')
   assert.equal(runs.disposals.length, 0)
 }
@@ -284,7 +259,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: { output: [{ type: 'text', text: 'structured reply' }], structured: { ranking: 'A' }, stopReason: 'completed' } }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, maxAttempts: 1 })
   const recordPath = '/run/packets/role-attempts/' + result.logicalGroupId + '/attempt-01.json'
   assert.notEqual(result.outputRef.path, recordPath)
   assert.deepEqual(JSON.parse(fops.files.get(result.outputRef.path)), { ranking: 'A' })
@@ -295,7 +270,7 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: { output: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }], stopReason: 'completed' } }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(result.outputPreview, 'first\nsecond')
   assert.equal(fops.files.get(result.outputRef.path), 'first\nsecond')
 }
@@ -317,7 +292,7 @@ const base = {
     structured: null, cleanupDegraded: false, cleanupError: null,
   })
   fops.files.set(groupDir + '/attempt-01.json', JSON.stringify(recoveredRecord))
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('must discover the record') }, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('must discover the record') }, maxAttempts: 1 })
   assert.equal(result.cached, true)
   assert.equal(result.output, 'recovered')
 }
@@ -325,10 +300,10 @@ const base = {
 {
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }])
-  const first = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1 })
+  const first = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1 })
   assert.equal(first.outcomeClass, 'provider-error')
   assert.equal((await fops.readJson('/run/packets/role-attempts/' + first.logicalGroupId + '/claim.json')).status, 'released')
-  const cached = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('terminal failure must not relaunch') }, maxAttempts: 1 })
+  const cached = await runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('terminal failure must not relaunch') }, maxAttempts: 1 })
   assert.equal(cached.cached, true)
   assert.equal(cached.outcomeClass, 'provider-error')
 }
@@ -337,19 +312,18 @@ const base = {
   const fops = makeMemoryFops()
   let timer = null
   let disposeCount = 0
-  const startSubagent = async (request) => {
+  const startChild = async (request, context = {}) => {
     timer()
     return {
-      id: 'hanging-child',
-      localAgent: { options: request.agentOptions ?? {} },
+      childId: 'hanging-child',
       result: new Promise((resolve) => {
-        if (request.signal.aborted) resolve(textResult('', 'aborted'))
-        else request.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
+        if (context.signal.aborted) resolve(textResult('', 'aborted'))
+        else context.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
       }),
       async dispose() { disposeCount += 1 },
     }
   }
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent, maxAttempts: 1, timeoutMs: 25, createAbortController: () => new AbortController(), schedule(callback) { timer = callback; return () => {} } })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild, maxAttempts: 1, timeoutMs: 25, createAbortController: () => new AbortController(), schedule(callback) { timer = callback; return () => {} } })
   assert.equal(result.outcomeClass, 'timeout')
   assert.equal(disposeCount, 1)
 }
@@ -362,7 +336,7 @@ const base = {
   const fops = makeMemoryFops()
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('done via the fallback') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, modelChain: chain, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, modelChain: chain, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(result.attempts[0].outcomeClass, 'provider-error')
@@ -384,7 +358,7 @@ const base = {
     { model: 'openai/gpt-5.6-sol', reasoningEffort: 'medium' },
     { model: 'deepseek-official/deepseek-v4-pro', reasoningEffort: 'high' },
   ]
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent.bind(runs), agentOptions: { ...base.agentOptions, provider: 'openai', model: 'gpt-5.6-sol', reasoningEffort: 'medium' }, modelChain, maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild.bind(runs), agentOptions: { ...base.agentOptions, provider: 'openai', model: 'gpt-5.6-sol', reasoningEffort: 'medium' }, modelChain, maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(runs.requests[0].agentOptions.reasoningEffort, 'medium')
   assert.equal(runs.requests[1].agentOptions.provider, 'deepseek-official')
@@ -400,7 +374,7 @@ const base = {
   const fops = makeMemoryFops()
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs = makeRuns([{ result: textResult('partial output before the cut', 'error') }, { result: textResult('recovered on fallback') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: chain, maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(result.attempts[0].outcomeClass, 'provider-error')
@@ -415,7 +389,7 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs1 = makeRuns([{ result: textResult('', 'error') }])
-  const first = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs1.startSubagent, modelChain: chain, breakerPath, maxAttempts: 1 })
+  const first = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs1.startChild, modelChain: chain, breakerPath, maxAttempts: 1 })
   assert.equal(first.outcomeClass, 'provider-error')
   const breaker = await fops.readJson(breakerPath)
   assert.equal(breaker.kind, 'model-breaker-cache', 'writer stamps the kind tag on a fresh file')
@@ -428,7 +402,7 @@ const base = {
     role: 'research_scout',
     fops,
     runDir: '/run',
-    startSubagent: runs2.startSubagent,
+    startChild: runs2.startChild,
     logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'node-1', step: 'scout', role: 'research_scout' },
     modelChain: chain,
     breakerPath,
@@ -453,12 +427,12 @@ const base = {
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   fops.files.set(breakerPath, JSON.stringify({ kind: 'model-breaker-cache', models: { 'acme/alpha': { blockedUntilMs: 2_000_000, lastOutcome: 'provider-error', lastAt: '1970-01-01T00:00:00.000Z', failures: 1 } } }, null, 2) + '\n')
   const runs1 = makeRuns([{ result: textResult('still on the fallback') }])
-  const r1 = await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs1.startSubagent, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'node-1', step: 'a', role: 'research_author' }, modelChain: chain, breakerPath, maxAttempts: 1 })
+  const r1 = await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs1.startChild, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'node-1', step: 'a', role: 'research_author' }, modelChain: chain, breakerPath, maxAttempts: 1 })
   assert.equal(r1.outcomeClass, 'success')
   assert.equal(runs1.requests[0].agentOptions.model, 'labs/model-x')
   now = 2_500_000
   const runs2 = makeRuns([{ result: textResult('primary is back') }])
-  const r2 = await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs2.startSubagent, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'node-1', step: 'b', role: 'research_author' }, modelChain: chain, breakerPath, maxAttempts: 1 })
+  const r2 = await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs2.startChild, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'node-1', step: 'b', role: 'research_author' }, modelChain: chain, breakerPath, maxAttempts: 1 })
   assert.equal(r2.outcomeClass, 'success')
   assert.equal(runs2.requests[0].agentOptions.provider, 'acme')
   assert.equal(runs2.requests[0].agentOptions.model, 'alpha')
@@ -474,7 +448,7 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs = makeRuns([{ result: textResult('', 'error') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: chain, breakerPath, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, breakerPath, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'provider-error')
   assert.equal(result.attempts.length, 3)
   assert.equal(runs.requests[0].agentOptions.model, 'alpha')
@@ -491,7 +465,7 @@ const base = {
   // primary's provider key must be stripped from the attempt options.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('local pick up') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'bare-fallback'], maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'bare-fallback'], maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(runs.requests[1].agentOptions.model, 'bare-fallback')
   assert.equal(runs.requests[1].agentOptions.provider, undefined)
@@ -506,8 +480,8 @@ const base = {
   const a = makeRuns([{ result: textResult('', 'error') }])
   const b = makeRuns([{ result: textResult('', 'error') }])
   const [ra, rb] = await Promise.all([
-    runner.runRole({ ...base, fops, runDir: '/run', startSubagent: a.startSubagent, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'n', step: 'x', role: 'research_author' }, modelChain: chain, breakerPath: '/art/model-breaker.json', maxAttempts: 1 }),
-    runner.runRole({ ...base, fops, runDir: '/run', startSubagent: b.startSubagent, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'n', step: 'y', role: 'research_author' }, modelChain: chain, breakerPath: '/art/model-breaker.json', maxAttempts: 1 }),
+    runner.runRole({ ...base, fops, runDir: '/run', startChild: a.startChild, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'n', step: 'x', role: 'research_author' }, modelChain: chain, breakerPath: '/art/model-breaker.json', maxAttempts: 1 }),
+    runner.runRole({ ...base, fops, runDir: '/run', startChild: b.startChild, logicalGroupKey: { runDigest: 'run-1', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'n', step: 'y', role: 'research_author' }, modelChain: chain, breakerPath: '/art/model-breaker.json', maxAttempts: 1 }),
   ])
   assert.equal(ra.outcomeClass, 'provider-error')
   assert.equal(rb.outcomeClass, 'provider-error')
@@ -521,7 +495,7 @@ const base = {
   // infrastructure-start (spawn itself throws) is a route failure: hands off.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ startError: new Error('provider "nope" is not recognized') }, { result: textResult('ok on fallback') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts[0].outcomeClass, 'infrastructure-start')
   assert.equal(runs.requests[1].agentOptions.model, 'labs/model-x')
@@ -531,7 +505,7 @@ const base = {
   // infrastructure-result (result promise rejects) is a route failure: hands off.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: Promise.reject(new Error('transport down')) }, { result: textResult('ok after reject') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts[0].outcomeClass, 'infrastructure-result')
   assert.equal(runs.requests[1].agentOptions.model, 'labs/model-x')
@@ -547,19 +521,18 @@ const base = {
   {
     const fops = makeMemoryFops()
     let timer = null
-    const startSubagent = async (request) => {
+    const startChild = async (request, context = {}) => {
       timer()
       return {
-        id: 'hang',
-      localAgent: { options: request.agentOptions ?? {} },
-      result: new Promise((resolve) => {
-        if (request.signal.aborted) resolve(textResult('', 'aborted'))
-        else request.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
-      }),
-      async dispose() {},
+        childId: 'hang',
+        result: new Promise((resolve) => {
+          if (context.signal.aborted) resolve(textResult('', 'aborted'))
+          else context.signal.addEventListener('abort', () => resolve(textResult('', 'aborted')), { once: true })
+        }),
+        async dispose() {},
+      }
     }
-  }
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent, modelChain: chain, breakerPath, maxAttempts: 1, timeoutMs: 25, createAbortController: () => new AbortController(), schedule(callback) { timer = callback; return () => {} } })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild, modelChain: chain, breakerPath, maxAttempts: 1, timeoutMs: 25, createAbortController: () => new AbortController(), schedule(callback) { timer = callback; return () => {} } })
     assert.equal(result.outcomeClass, 'timeout')
     assert.equal(result.attempts.length, 1)
     assert.equal(await fops.readJson(breakerPath), undefined, 'timeout must not write a breaker entry')
@@ -568,7 +541,7 @@ const base = {
   {
     const fops = makeMemoryFops()
     const runs = makeRuns([{ result: textResult('I refuse', 'refusal') }])
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: chain, breakerPath, maxAttempts: 3 })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, breakerPath, maxAttempts: 3 })
     assert.equal(result.outcomeClass, 'refusal')
     assert.equal(result.attempts.length, 1)
     assert.equal(runs.starts, 1, 'refusal must not consume the fallback')
@@ -578,7 +551,7 @@ const base = {
   {
     const fops = makeMemoryFops()
     const runs = makeRuns([{ result: textResult('not JSON', 'completed') }])
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, modelChain: chain, breakerPath, maxAttempts: 3 })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, outputMode: 'schema', outputSchema: { type: 'object', properties: { ranking: { type: 'string' } }, required: ['ranking'], additionalProperties: false }, modelChain: chain, breakerPath, maxAttempts: 3 })
     assert.equal(result.outcomeClass, 'schema-miss')
     assert.equal(result.attempts.length, 1)
     assert.equal(await fops.readJson(breakerPath), undefined, 'schema-miss must not write a breaker entry')
@@ -593,7 +566,7 @@ const base = {
   fops.files.set(breakerPath, 'not json {{{')
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs = makeRuns([{ result: textResult('', 'error') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: chain, breakerPath, maxAttempts: 1 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, breakerPath, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'provider-error')
   assert.equal(runs.requests[0].agentOptions.model, 'alpha', 'corrupt breaker must not skip the preferred model')
   const rewritten = JSON.parse(fops.files.get(breakerPath))
@@ -608,7 +581,7 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   fops.files.set(breakerPath, JSON.stringify({ kind: 'model-breaker-cache', models: { 'acme/alpha': { blockedUntilMs: 1_000, lastOutcome: 'provider-error', lastAt: 'x', failures: 1 } } }))
   const runs = makeRuns([{ result: textResult('preferred again') }])
-  const result = await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1 })
+  const result = await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(runs.requests[0].agentOptions.model, 'alpha', 'an expired entry must not block the model')
 }
@@ -617,7 +590,7 @@ const base = {
   // Duplicates and junk in modelChain are deduped/handled by the runner.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('ok') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme/alpha', '  ', 'acme-beta/labs/model-x'], maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme/alpha', '  ', 'acme-beta/labs/model-x'], maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(runs.requests[1].agentOptions.model, 'labs/model-x')
@@ -643,7 +616,7 @@ const base = {
     outputRef: null, structured: null, cleanupDegraded: false, cleanupError: null,
   })))
   const runs = makeRuns([{ result: textResult('resumed on fallback') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 3 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 3 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(result.attempts[0].attempt, 1)
@@ -657,7 +630,7 @@ const base = {
   const fops = makeMemoryFops()
   const breakerPath = '/art/model-breaker.json'
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('adhoc ok') }])
-  const result = await runner.runRole({ ...base, fops, startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   const breaker = await fops.readJson(breakerPath)
@@ -674,8 +647,8 @@ const base = {
   const runsA = makeRuns([{ result: textResult('', 'error') }])
   const runsB = makeRuns([{ result: textResult('', 'error') }])
   await Promise.all([
-    runner.runRole({ ...base, role: 'research_scout', fops, runDir: '/run', startSubagent: runsA.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'race', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_scout' } }),
-    runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startSubagent: runsB.startSubagent, modelChain: ['acme-qwen/labs/qwen-max', 'acme/alpha'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'race', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } }),
+    runner.runRole({ ...base, role: 'research_scout', fops, runDir: '/run', startChild: runsA.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'race', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_scout' } }),
+    runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startChild: runsB.startChild, modelChain: ['acme-qwen/labs/qwen-max', 'acme/alpha'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'race', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } }),
   ])
   const breaker = JSON.parse(fops.files.get(breakerPath))
   assert.equal(breaker.kind, 'model-breaker-cache')
@@ -696,7 +669,7 @@ const base = {
   failing.writeTextIntent = guard(inner.writeTextIntent)
   failing.writeTextNew = guard(inner.writeTextNew)
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('rescued by fallback') }])
-  const result = await runner.runRole({ ...base, fops: failing, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops: failing, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts.length, 2)
   assert.equal(inner.files.has('/art/model-breaker.json'), false, 'breaker file was never written')
@@ -707,7 +680,7 @@ const base = {
   // hands off to the next model, never a content-level same-model retry.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: Promise.reject(new Error('429 Too Many Requests: rate limit exceeded')) }, { result: textResult('after 429') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme-qwen/labs/qwen-max', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme-qwen/labs/qwen-max', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.attempts[0].outcomeClass, 'infrastructure-result')
   assert.match(String(result.attempts[0].diagnostic ?? ''), /429/)
@@ -725,12 +698,12 @@ const base = {
   const cooldown = 1000
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const runs1 = makeRuns([{ result: textResult('', 'error') }])
-  await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs1.startSubagent, modelChain: chain, breakerPath, fallbackCooldownMs: cooldown, maxAttempts: 1, logicalGroupKey: { runDigest: 'probe', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: '1', step: 'x', role: 'research_author' } })
+  await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs1.startChild, modelChain: chain, breakerPath, fallbackCooldownMs: cooldown, maxAttempts: 1, logicalGroupKey: { runDigest: 'probe', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: '1', step: 'x', role: 'research_author' } })
   const entry1 = JSON.parse(fops.files.get(breakerPath)).models['acme/alpha']
   assert.equal(entry1.blockedUntilMs, cooldown)
   now = cooldown + 10 // past expiry
   const runs2 = makeRuns([{ result: textResult('', 'error') }, { result: textResult('the fallback saves it') }])
-  const result2 = await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs2.startSubagent, modelChain: chain, breakerPath, fallbackCooldownMs: cooldown, maxAttempts: 2, logicalGroupKey: { runDigest: 'probe', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: '2', step: 'x', role: 'research_author' } })
+  const result2 = await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs2.startChild, modelChain: chain, breakerPath, fallbackCooldownMs: cooldown, maxAttempts: 2, logicalGroupKey: { runDigest: 'probe', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: '2', step: 'x', role: 'research_author' } })
   assert.equal(result2.outcomeClass, 'success')
   assert.equal(result2.attempts[0].requestedModel, 'alpha', 'expired model is re-probed')
   const entry2 = JSON.parse(fops.files.get(breakerPath)).models['acme/alpha']
@@ -745,10 +718,10 @@ const base = {
   const fops = makeMemoryFops()
   const breakerPath = '/art/model-breaker.json'
   const runsA = makeRuns([{ result: textResult('', 'error') }])
-  await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runsA.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'legacy', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_author' } })
+  await runner.runRole({ ...base, fops, runDir: '/run', startChild: runsA.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'legacy', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_author' } })
   const before = fops.files.get(breakerPath)
   const runsB = makeRuns([{ result: textResult('', 'error') }])
-  const resultB = await runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startSubagent: runsB.startSubagent, agentOptions: { provider: 'acme', model: 'alpha' }, breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'legacy', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } })
+  const resultB = await runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startChild: runsB.startChild, agentOptions: { provider: 'acme', model: 'alpha' }, breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'legacy', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } })
   assert.equal(resultB.outcomeClass, 'provider-error')
   assert.equal(runsB.requests[0].agentOptions.model, 'alpha', 'legacy role runs its model despite the breaker')
   assert.equal(fops.files.get(breakerPath), before, 'legacy failure must not touch the breaker file')
@@ -763,7 +736,7 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   fops.files.set(breakerPath, JSON.stringify({ kind: 'model-breaker-cache', models: { 'acme/alpha': { blockedUntilMs: 500, lastOutcome: 'provider-error', lastAt: 'x', failures: 1 }, 'acme-beta/labs/model-x': { blockedUntilMs: 400, lastOutcome: 'provider-error', lastAt: 'x', failures: 1 } } }))
   const runs = makeRuns([{ result: textResult('recovered on the soonest window') }])
-  const result = await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1 })
+  const result = await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(runs.requests[0].agentOptions.model, 'labs/model-x', 'the soonest-unblocking model is probed')
 }
@@ -773,13 +746,13 @@ const base = {
   // Ceiling clamp: budget 99 -> exactly 5 attempts, all on the route-failure path.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('', 'error') }, { result: textResult('', 'error') }, { result: textResult('', 'error') }, { result: textResult('', 'error') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 99 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 99 })
   assert.equal(result.outcomeClass, 'provider-error')
   assert.equal(result.attempts.length, 5, 'ceiling clamps the budget to 5')
   // Truncation: chain [P,F1,F2,F3] with budget 3 -> F3 never attempted.
   const fops2 = makeMemoryFops()
   const runs2 = makeRuns([{ result: textResult('', 'error') }, { result: textResult('', 'error') }, { result: textResult('', 'error') }])
-  const result2 = await runner.runRole({ ...base, fops: fops2, runDir: '/run', startSubagent: runs2.startSubagent, modelChain: ['m/one', 'm/two', 'm/three', 'm/four'], maxAttempts: 3 })
+  const result2 = await runner.runRole({ ...base, fops: fops2, runDir: '/run', startChild: runs2.startChild, modelChain: ['m/one', 'm/two', 'm/three', 'm/four'], maxAttempts: 3 })
   assert.equal(result2.outcomeClass, 'provider-error')
   const models = result2.attempts.map((a) => a.requestedModel)
   assert.deepEqual(models, ['one', 'two', 'three'], 'F3 is never attempted inside the budget')
@@ -792,18 +765,31 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   const chain = ['acme/alpha', 'acme-beta/labs/model-x']
   const cases = [
-    ['max-tokens', { result: textResult('too long', 'max-tokens') }],
     ['empty-output', { result: textResult('', 'completed') }],
     ['aborted', { result: textResult('partial', 'aborted') }],
   ]
   for (const [expectedClass, script] of cases) {
     const fops = makeMemoryFops()
     const runs = makeRuns([script])
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: chain, breakerPath, maxAttempts: 3, logicalGroupKey: { runDigest: 'neg', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: expectedClass, step: 'x', role: 'research_author' } })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, breakerPath, maxAttempts: 3, logicalGroupKey: { runDigest: 'neg', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: expectedClass, step: 'x', role: 'research_author' } })
     assert.equal(result.outcomeClass, expectedClass, expectedClass + ' class')
     assert.equal(result.attempts.length, 1, expectedClass + ': no second attempt')
     assert.equal(runs.starts, 1, expectedClass + ': fallback must not be consumed')
     assert.equal(await fops.readJson(breakerPath), undefined, expectedClass + ': no breaker write')
+  }
+  // max-tokens is the one content outcome whose rc.5 retry is a fresh child, so
+  // it does consume the attempt budget — but still never switches the model
+  // chain and never writes a breaker entry.
+  {
+    const fops = makeMemoryFops()
+    const runs = makeRuns([{ result: textResult('too long', 'max-tokens') }])
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: chain, breakerPath, maxAttempts: 3 })
+    assert.equal(result.outcomeClass, 'max-tokens')
+    assert.equal(result.attempts.length, 3, 'max-tokens retries within the attempt budget')
+    assert.ok(result.attempts.every((attempt) => attempt.requestedModel === 'alpha'), 'max-tokens never switches the model route')
+    assert.equal(runs.starts, 3)
+    assert.equal(result.sameChildRetry, false)
+    assert.equal(await fops.readJson(breakerPath), undefined, 'max-tokens writes no breaker entry')
   }
 }
 
@@ -812,7 +798,7 @@ const base = {
   // failed model's fragment lives only in its attempt record.
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('PARTIAL-FRAGMENT garbage', 'error') }, { result: textResult('CLEAN-OUTPUT') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath: '/art/model-breaker.json', maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(result.output, 'CLEAN-OUTPUT', 'final output is only the fallback attempt')
   assert.match(String(result.attempts[0].outputPreview ?? ''), /PARTIAL-FRAG/)
@@ -879,7 +865,7 @@ const base = {
     const breakerPath = 'model-breaker.json'
     await Promise.all(Array.from({ length: 8 }, (_, i) => {
       const runs = makeRuns([{ result: textResult('', 'error') }])
-      return runner.runRole({ ...base, role: 'research_scout', fops: realFops, runDir: 'run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'realfs', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'g' + i, step: 'x', role: 'research_scout' } })
+      return runner.runRole({ ...base, role: 'research_scout', fops: realFops, runDir: 'run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'realfs', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'g' + i, step: 'x', role: 'research_scout' } })
     }))
     const parsed = JSON.parse(await nodeFs.readFile(path.join(realDir, breakerPath), 'utf8'))
     assert.ok(parsed.models['acme/alpha'], 'real-FS breaker entry survived the race')
@@ -895,9 +881,9 @@ const base = {
   const fops = makeMemoryFops()
   const breakerPath = '/art/model-breaker.json'
   const runsA = makeRuns([{ result: textResult('', 'error') }])
-  await runner.runRole({ ...base, role: 'research_scout', fops, runDir: '/run', startSubagent: runsA.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'xrole', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_scout' } })
+  await runner.runRole({ ...base, role: 'research_scout', fops, runDir: '/run', startChild: runsA.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'xrole', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'a', step: 'x', role: 'research_scout' } })
   const runsB = makeRuns([{ result: textResult('critic on own fallback') }])
-  const resultB = await runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startSubagent: runsB.startSubagent, modelChain: ['acme/alpha', 'acme-qwen/labs/qwen-max'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'xrole', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } })
+  const resultB = await runner.runRole({ ...base, role: 'research_critic', fops, runDir: '/run', startChild: runsB.startChild, modelChain: ['acme/alpha', 'acme-qwen/labs/qwen-max'], breakerPath, maxAttempts: 1, logicalGroupKey: { runDigest: 'xrole', projectId: 'proj-1', contractDigest: 'contract-1', nodeId: 'b', step: 'x', role: 'research_critic' } })
   assert.equal(resultB.outcomeClass, 'success')
   assert.equal(runsB.requests[0].agentOptions.model, 'labs/qwen-max', 'role B skips the cross-blocked primary')
 }
@@ -910,7 +896,7 @@ const base = {
   const breakerPath = '/art/model-breaker.json'
   fops.files.set(breakerPath, JSON.stringify({ kind: 'model-breaker-cache', models: { 'stale/model': { blockedUntilMs: 100, lastOutcome: 'provider-error', lastAt: 'x', failures: 3 }, 'live/model': { blockedUntilMs: Number.MAX_SAFE_INTEGER, lastOutcome: 'provider-error', lastAt: 'x', failures: 1 } } }))
   const runs = makeRuns([{ result: textResult('', 'error') }])
-  await clocked.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['fresh/model', 'live/model'], breakerPath, maxAttempts: 1 })
+  await clocked.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['fresh/model', 'live/model'], breakerPath, maxAttempts: 1 })
   const models = JSON.parse(fops.files.get(breakerPath)).models
   assert.ok(models['fresh/model'], 'new failure recorded')
   assert.ok(models['live/model'], 'live entry retained')
@@ -922,7 +908,7 @@ const base = {
   // fallback must ADD the provider (the reverse of L1.6).
   const fops = makeMemoryFops()
   const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('prefixed fallback ok') }])
-  const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, agentOptions: { model: 'local-only-model' }, modelChain: ['local-only-model', 'acme-beta/labs/model-x'], maxAttempts: 2 })
+  const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, agentOptions: { model: 'local-only-model' }, modelChain: ['local-only-model', 'acme-beta/labs/model-x'], maxAttempts: 2 })
   assert.equal(result.outcomeClass, 'success')
   assert.equal(runs.requests[0].agentOptions.provider, undefined)
   assert.equal(runs.requests[1].agentOptions.provider, 'acme-beta', 'prefixed fallback sets the provider')
@@ -973,8 +959,8 @@ const base = {
   const highFops = makeMemoryFops(); const lowFops = makeMemoryFops()
   const highRuns = makeRuns([{ result: textResult('high effort') }])
   const lowRuns = makeRuns([{ result: textResult('low effort') }])
-  await runner.runRole({ ...base, fops: highFops, runDir: '/run', startSubagent: highRuns.startSubagent, agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, maxAttempts: 1 })
-  await runner.runRole({ ...base, fops: lowFops, runDir: '/run', startSubagent: lowRuns.startSubagent, agentOptions: { ...base.agentOptions, reasoningEffort: 'low' }, maxAttempts: 1 })
+  await runner.runRole({ ...base, fops: highFops, runDir: '/run', startChild: highRuns.startChild, agentOptions: { ...base.agentOptions, reasoningEffort: 'high' }, maxAttempts: 1 })
+  await runner.runRole({ ...base, fops: lowFops, runDir: '/run', startChild: lowRuns.startChild, agentOptions: { ...base.agentOptions, reasoningEffort: 'low' }, maxAttempts: 1 })
   const highOwner = [...highFops.files.keys()].find((file) => file.endsWith('/owner.json'))
   const lowOwner = [...lowFops.files.keys()].find((file) => file.endsWith('/owner.json'))
   assert.notEqual(highOwner, lowOwner)
@@ -985,7 +971,8 @@ const base = {
 // context into profile resolution: a fresh, workspace-matched, all-enforced
 // attestation unlocks the broad baseline; anything else fails closed to the
 // role's narrow default profile. Config may only narrow, never expand, in
-// either state — the child's toolFilter is exactly what this resolves.
+// either state — the child Agent Preset's tool set is exactly what this
+// resolves, and the dispatch registers that preset from the resolved profile.
 {
   const profiles = createLibraries.profiles
   const core = createLibraries.core
@@ -1061,9 +1048,10 @@ const base = {
 }
 
 // ── Phase 2: file-based dispatch through autoresearch_spawn_role ────────────
-// The receipt lives in the run directory; the spawn plan (and its
-// recommendedRunRoleCall.toolFilter) is the child-facing tooling — it must
-// reflect the attested broad baseline only when a fresh receipt is on disk.
+// The receipt lives in the run directory; the spawn plan is the child-facing
+// description — its `childComposition` block names the mechanism (a dynamic
+// Agent Preset registered at dispatch) and carries the resolved tool set, so it
+// must reflect the attested broad baseline only when a fresh receipt is on disk.
 {
   const dispatchBaseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-role-runner-dispatch-'))
   try {
@@ -1100,7 +1088,11 @@ const base = {
     const unattested = await spawnRole.execute(args, exec)
     assert.equal(unattested.ok, true)
     assert.deepEqual([...unattested.plan.tools].sort(), CODER_NARROW)
-    assert.deepEqual([...unattested.plan.recommendedRunRoleCall.toolFilter.allow].sort(), CODER_NARROW)
+    assert.deepEqual([...unattested.plan.recommendedRunRoleCall.childComposition.tools].sort(), CODER_NARROW)
+    assert.equal(unattested.plan.recommendedRunRoleCall.childComposition.mechanism, 'dynamic-agent-preset')
+    assert.equal(unattested.plan.recommendedRunRoleCall.toolFilter, undefined, 'the removed rc.2 toolFilter request field must not be planned')
+    assert.equal(unattested.plan.recommendedRunRoleCall.personaSource, undefined, 'the removed rc.2 persona request field must not be planned')
+    assert.match(unattested.plan.recommendedRunRoleCall.childComposition.personaSource, /roles\/research_coder\.md/)
 
     // A fresh, fully-enforced, workspace-matched receipt unlocks the broad
     // baseline in the very plan the child would be spawned with.
@@ -1118,7 +1110,7 @@ const base = {
     const attested = await spawnRole.execute(args, exec)
     assert.equal(attested.ok, true)
     assert.deepEqual([...attested.plan.tools].sort(), BROAD)
-    assert.deepEqual([...attested.plan.recommendedRunRoleCall.toolFilter.allow].sort(), BROAD)
+    assert.deepEqual([...attested.plan.recommendedRunRoleCall.childComposition.tools].sort(), BROAD)
     // The spawn audit persists the exact grant the child receives.
     assert.ok(attested.auditPath && attested.auditPath.includes('packets/spawn_research_coder_'), 'audit path under runDir/packets/')
     const audit = JSON.parse(await fs.readFile(attested.auditPath, 'utf8'))
@@ -1160,7 +1152,7 @@ const base = {
   {
     const fops = makeMemoryFops()
     const runs = makeRuns([{ result: textResult('done') }])
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, maxAttempts: 1, roleTask: roleTaskFields() })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, maxAttempts: 1, roleTask: roleTaskFields() })
     const groupDir = '/run/packets/role-attempts/' + result.logicalGroupId
     const task = JSON.parse(fops.files.get(groupDir + '/task.json'))
     assert.equal(task.kind, 'role-task')
@@ -1187,9 +1179,30 @@ const base = {
     assert.equal(roleResult.outputRef.hash, core.sha256Text('done'))
     // Replaying the same packet is a no-op (idempotent create-if-absent).
     const runsAgain = makeRuns([{ result: textResult('done') }])
-    const replay = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runsAgain.startSubagent, maxAttempts: 1, roleTask: roleTaskFields() })
+    const replay = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runsAgain.startChild, maxAttempts: 1, roleTask: roleTaskFields() })
     assert.equal(replay.cached, true)
     assert.equal(runsAgain.starts, 0)
+    await assert.rejects(
+      () => runner.runRole({ ...base, fops, runDir: '/run', startChild: runsAgain.startChild, maxAttempts: 1, roleTask: roleTaskFields({ contextDigest: 'changed-context' }) }),
+      /role task packet conflict/,
+      'a changed task packet must be rejected before a cached success is returned',
+    )
+    assert.equal(runsAgain.starts, 0)
+  }
+
+  // A changed packet must also be rejected before a cached terminal failure.
+  {
+    const fops = makeMemoryFops()
+    const failedRuns = makeRuns([{ result: textResult('declined', 'refusal') }])
+    const failed = await runner.runRole({ ...base, fops, runDir: '/run', startChild: failedRuns.startChild, maxAttempts: 1, roleTask: roleTaskFields() })
+    assert.equal(failed.outcomeClass, 'refusal')
+    const replayRuns = makeRuns([{ result: textResult('must not run') }])
+    await assert.rejects(
+      () => runner.runRole({ ...base, fops, runDir: '/run', startChild: replayRuns.startChild, maxAttempts: 1, roleTask: roleTaskFields({ description: 'changed after failure' }) }),
+      /role task packet conflict/,
+      'a changed task packet must be rejected before a cached failure is returned',
+    )
+    assert.equal(replayRuns.starts, 0)
   }
 
   // 2. A different packet for the same logical group is a conflict; a packet
@@ -1202,14 +1215,14 @@ const base = {
     const other = core.makeRecord('role-task', roleTaskFields({ description: 'a different task', logicalGroupId: groupId }))
     fops.files.set(groupDir + '/task.json', JSON.stringify(other, null, 2) + '\n')
     await assert.rejects(
-      () => runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('must not spawn') }, maxAttempts: 1, roleTask: roleTaskFields() }),
+      () => runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('must not spawn') }, maxAttempts: 1, roleTask: roleTaskFields() }),
       /role task packet conflict/,
     )
   }
   {
     const fops = makeMemoryFops()
     await assert.rejects(
-      () => runner.runRole({ ...base, fops, runDir: '/run', startSubagent: async () => { throw new Error('must not spawn') }, maxAttempts: 1, roleTask: roleTaskFields({ contractDigest: 'other-contract' }) }),
+      () => runner.runRole({ ...base, fops, runDir: '/run', startChild: async () => { throw new Error('must not spawn') }, maxAttempts: 1, roleTask: roleTaskFields({ contractDigest: 'other-contract' }) }),
       /roleTask\.contractDigest does not match the bound run identity/,
     )
   }
@@ -1220,15 +1233,20 @@ const base = {
   {
     const runs = makeRuns([{ result: textResult('configured ok') }])
     const fops = makeMemoryFops()
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 1 })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 1 })
     assert.equal(result.outcomeClass, 'success')
     assert.equal(result.routeSource, 'configured')
-    assert.deepEqual(result.route, { requested: { provider: 'acme', model: 'alpha', maxTokens: 1234, reasoningEffort: null }, actual: { provider: 'acme', model: 'alpha', reasoningEffort: null }, source: 'configured' })
+    // rc.5 activations expose no Agent options, so the actual route is recorded
+    // as null, not guessed from the request: the requested route is authoritative.
+    assert.deepEqual(result.route, { requested: { provider: 'acme', model: 'alpha', maxTokens: 1234, reasoningEffort: null }, actual: { provider: null, model: null, reasoningEffort: null }, source: 'configured' })
+    assert.equal(result.actualProvider, null)
+    assert.equal(result.actualModel, null)
+    assert.equal(result.actualReasoningEffort, null)
   }
   {
     const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('fallback ok') }])
     const fops = makeMemoryFops()
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha', 'acme-beta/labs/model-x'], maxAttempts: 2 })
     assert.equal(result.outcomeClass, 'success')
     assert.equal(result.routeSource, 'fallback')
     assert.equal(result.selectedModel, 'acme-beta/labs/model-x')
@@ -1237,7 +1255,7 @@ const base = {
   {
     const runs = makeRuns([{ result: textResult('', 'error') }, { result: textResult('degraded ok') }])
     const fops = makeMemoryFops()
-    const result = await runner.runRole({ ...base, fops, runDir: '/run', startSubagent: runs.startSubagent, modelChain: ['acme/alpha'], degradedModel: 'acme-degraded/fallback-model', maxAttempts: 2 })
+    const result = await runner.runRole({ ...base, fops, runDir: '/run', startChild: runs.startChild, modelChain: ['acme/alpha'], degradedModel: 'acme-degraded/fallback-model', maxAttempts: 2 })
     assert.equal(result.outcomeClass, 'success')
     assert.equal(result.routeSource, 'coordinator-degradation', 'the degraded model is recorded as coordinator-degradation, never as configured')
     assert.equal(result.selectedModel, 'acme-degraded/fallback-model')
@@ -1250,12 +1268,12 @@ const base = {
     const fops = makeMemoryFops()
     fops.files.set('/run/stable.md', 'untouched')
     fops.files.set('/proj/stable.md', 'untouched')
-    const startSubagent = async () => {
+    const startChild = async () => {
       await fops.writeText('/proj/plan.json', '{"projectId":"proj-1"}')
-      return { id: 'guard-child', localAgent: { options: {} }, result: Promise.resolve(textResult('wrote the plan without asking')), async dispose() {} }
+      return { childId: 'guard-child', result: Promise.resolve(textResult('wrote the plan without asking')), async dispose() {} }
     }
     const result = await runner.runRole({
-      ...base, fops, runDir: '/run', startSubagent, maxAttempts: 1,
+      ...base, fops, runDir: '/run', startChild, maxAttempts: 1,
       roleTask: roleTaskFields({ readRoots: ['/run', '/proj'] }),
       guardScan: { roots: ['/run', '/proj'], otherRunRoots: [] },
     })
@@ -1281,13 +1299,13 @@ const base = {
   {
     const fops = makeMemoryFops()
     fops.files.set('/proj/stable.md', 'untouched')
-    const startSubagent = async () => {
+    const startChild = async () => {
       await fops.writeText('/proj/plan.json', '{"projectId":"proj-1"}')
-      return { id: 'guard-child', localAgent: { options: {} }, result: Promise.resolve(textResult('approved plan edit')), async dispose() {} }
+      return { childId: 'guard-child', result: Promise.resolve(textResult('approved plan edit')), async dispose() {} }
     }
     const token = core.makeApprovalToken({ approvalClass: 'plan', contractDigest: 'contract-1', nodeId: 'node-1', issuedAt: new Date().toISOString(), reason: 'coordinator approved the plan edit' })
     const result = await runner.runRole({
-      ...base, fops, runDir: '/run', startSubagent, maxAttempts: 1,
+      ...base, fops, runDir: '/run', startChild, maxAttempts: 1,
       roleTask: roleTaskFields({ readRoots: ['/run', '/proj'] }),
       guardScan: { roots: ['/run', '/proj'], otherRunRoots: [] },
       approvalTokens: [token],
@@ -1303,13 +1321,13 @@ const base = {
   //    'out-of-scope' class can never be token-authorized.
   {
     const fops = makeMemoryFops()
-    const startSubagent = async () => {
+    const startChild = async () => {
       await fops.writeText('/proj/some-random-note.txt', 'stray')
-      return { id: 'guard-child', localAgent: { options: {} }, result: Promise.resolve(textResult('stray file')), async dispose() {} }
+      return { childId: 'guard-child', result: Promise.resolve(textResult('stray file')), async dispose() {} }
     }
     const planToken = core.makeApprovalToken({ approvalClass: 'plan', contractDigest: 'contract-1', nodeId: 'node-1', issuedAt: new Date().toISOString() })
     const result = await runner.runRole({
-      ...base, fops, runDir: '/run', startSubagent, maxAttempts: 1,
+      ...base, fops, runDir: '/run', startChild, maxAttempts: 1,
       roleTask: roleTaskFields({ readRoots: ['/run', '/proj'] }),
       guardScan: { roots: ['/run', '/proj'], otherRunRoots: [] },
       approvalTokens: [planToken],

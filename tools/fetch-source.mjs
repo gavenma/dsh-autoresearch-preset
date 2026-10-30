@@ -261,33 +261,74 @@ export async function renderPdfPages(params = {}) {
     }
   }
 
-  await fs.mkdir(outputDir, { recursive: true })
+  // The renderer's filesystem work is session-bound when the caller supplies an
+  // `io` adapter (the coordinator does): staging, listing, and cleanup then run
+  // under the same policy as the rest of the run. The node:fs fallback exists
+  // only for direct library use with no harness services.
+  const io = params.io ?? {
+    ensureDir: async (dir) => { await fs.mkdir(dir, { recursive: true }) },
+    listDir: async (dir) => await fs.readdir(dir),
+    stageBytes: async (target, data) => { await fs.writeFile(target, data) },
+    remove: async (target) => { await fs.rm(target, { force: true }) },
+  }
+
   const sourcePath = path.join(outputDir, '.source.pdf')
-  await fs.writeFile(sourcePath, bytes)
+  const staged = await io.ensureDir(outputDir)
+    .then(() => io.stageBytes(sourcePath, bytes))
+    .then(() => ({ ok: true }), (error) => ({ ok: false, error }))
+  if (!staged.ok) {
+    return {
+      ok: false,
+      paths: [],
+      renderedPages: [],
+      skipped,
+      reason: 'could not stage the source PDF for rasterization: ' + (staged.error instanceof Error ? staged.error.message : String(staged.error)),
+    }
+  }
   const paths = []
   const renderedPages = []
+  let stagedRemoved = false
   try {
     for (const page of targets) {
-      const prefix = path.join(outputDir, `page-${String(page).padStart(2, '0')}`)
-      const handle = subprocess.spawn({
-        argv: [binary, '-f', String(page), '-l', String(page), '-r', String(dpi), '-png', sourcePath, prefix],
-        cwd: params.cwd ?? outputDir,
-        ...(params.signal === undefined ? {} : { signal: params.signal }),
-      })
+      const prefix = path.join(outputDir, 'page-' + String(page).padStart(2, '0'))
+      // DSH requires a complete spawn request: an explicit collected-output
+      // disposition per stream and a positive termination grace. `graceMs` is
+      // drain/termination grace, not an execution deadline.
+      let handle
+      try {
+        handle = subprocess.spawn({
+          argv: [binary, '-f', String(page), '-l', String(page), '-r', String(dpi), '-png', sourcePath, prefix],
+          cwd: params.cwd ?? outputDir,
+          stdio: {
+            stdin: 'ignore',
+            stdout: { maxBytes: 65536 },
+            stderr: { maxBytes: 65536 },
+          },
+          graceMs: 120000,
+          ...(params.signal === undefined ? {} : { signal: params.signal }),
+        })
+      } catch (error) {
+        return { ok: false, paths, renderedPages, skipped, reason: 'rasterizer could not start on page ' + page + ': ' + (error instanceof Error ? error.message : String(error)) }
+      }
       let outcome
       try {
         outcome = await handle.done
       } catch (error) {
-        return { ok: false, paths, renderedPages, skipped, reason: `rasterizer failed on page ${page}: ${error instanceof Error ? error.message : String(error)}` }
+        return { ok: false, paths, renderedPages, skipped, reason: 'rasterizer failed on page ' + page + ': ' + (error instanceof Error ? error.message : String(error)) }
       }
       if (outcome !== undefined && outcome.exitCode !== 0) {
-        return { ok: false, paths, renderedPages, skipped, reason: `rasterizer exited ${outcome.exitCode} on page ${page}.` }
+        return { ok: false, paths, renderedPages, skipped, reason: 'rasterizer exited ' + outcome.exitCode + ' on page ' + page + '.' }
       }
       // pdftoppm names its output after the page number in the document, not
       // the requested index, so discover the artifact rather than guessing.
-      const written = (await fs.readdir(outputDir)).filter((name) => name.startsWith(path.basename(prefix)) && name.endsWith('.png')).sort()
+      let written
+      try {
+        written = (await io.listDir(outputDir)).filter((name) => name.startsWith(path.basename(prefix)) && name.endsWith('.png')).sort()
+      } catch (error) {
+        return { ok: false, paths, renderedPages, skipped, reason: 'rasterizer output could not be listed for page ' + page + ': ' + (error instanceof Error ? error.message : String(error)) }
+      }
       if (written.length === 0) {
-        return { ok: false, paths, renderedPages, skipped, reason: `rasterizer produced no image for page ${page}.` }
+        return { ok: false, paths, renderedPages, skipped, reason: 'rasterizer produced no image for page ' + page + '.' }
       }
       for (const name of written) {
         const absolute = path.join(outputDir, name)
@@ -295,12 +336,32 @@ export async function renderPdfPages(params = {}) {
         renderedPages.push(page)
       }
     }
-    return { ok: paths.length > 0, paths, renderedPages, skipped, ...(paths.length === 0 ? { reason: 'rasterizer produced no page images.' } : {}) }
+    // Take the staged source out BEFORE answering success, so a residue that
+    // could not be removed is reported with the result instead of being
+    // discarded: the caller treats the returned paths as a complete staging
+    // closure and would never look for a leftover `.source.pdf`.
+    let cleanupError = null
+    try { await io.remove(sourcePath) } catch (error) {
+      cleanupError = 'staged source PDF could not be removed: ' + (error instanceof Error ? error.message : String(error))
+    }
+    stagedRemoved = true
+    return {
+      ok: paths.length > 0,
+      paths,
+      renderedPages,
+      skipped,
+      ...(cleanupError === null ? {} : { cleanupError }),
+      ...(paths.length === 0 ? { reason: 'rasterizer produced no page images.' } : {}),
+    }
   } finally {
-    await fs.rm(sourcePath, { force: true })
+    // A FAILED render carries its own reason; the caller owns residue from that
+    // path (it already has an error), so cleanup stays best-effort there. The
+    // success path above performed and reported its own cleanup.
+    if (!stagedRemoved) {
+      try { await io.remove(sourcePath) } catch { /* the failure result names the render problem; the caller cleans up */ }
+    }
   }
 }
-
 async function fetchWithRetry(url, options, maxAttempts) {
   let lastError
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -361,8 +422,17 @@ export async function fetchDirect(url, config, options = {}) {
     const extracted = await extractPdf(bytes.slice(), resolved.maxBodyChars, options.workerSrc)
     // Hand the original bytes to the caller so a page-image request does not
     // re-download the document, and so rendering never depends on the text cap.
+    // A requested rendering failure is DATA, not an exception to discard: the
+    // caller must report "text retrieved, page images failed" instead of a
+    // silent text-only success whose requested images simply went missing.
+    let pageImages = null
+    let pageRenderError = null
     if (typeof options.onPdfBytes === 'function') {
-      try { await options.onPdfBytes({ bytes, pageCount: extracted.totalPages }) } catch { /* rendering is additive; never fail the fetch */ }
+      try {
+        pageImages = await options.onPdfBytes({ bytes, pageCount: extracted.totalPages })
+      } catch (error) {
+        pageRenderError = error instanceof Error ? error.message : String(error)
+      }
     }
     return {
       url: current.href,
@@ -373,6 +443,8 @@ export async function fetchDirect(url, config, options = {}) {
       pagesRead: extracted.pagesRead,
       totalPages: extracted.totalPages,
       availableChars: extracted.availableChars,
+      pageImages,
+      pageRenderError,
       via: 'direct-pdf',
     }
   }

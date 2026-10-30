@@ -1,5 +1,6 @@
-// AUTO-GENERATED Linear entry, generation b21ee0e34cdd. Source: src/linear.mjs.
-import * as autoresearchCore from "./autoresearch-core-b21ee0e34cdd.mjs"
+// AUTO-GENERATED Linear entry, generation f295a8687206. Source: src/linear.mjs.
+import * as autoresearchCore from "./autoresearch-core-f295a8687206.mjs"
+import * as harnessAdapters from './harness-adapters.mjs'
 // ── lib/pathutil.js ──
 'use strict'
 // Pure POSIX-style path utilities. No node:path dependency, so the same code
@@ -1235,8 +1236,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = makeLinear
 // block projection (plan §4.5), idempotent revision-request comments, and the
 // runtime build probe.
 
-export const EMBEDDED_GENERATION = 'b21ee0e34cdd'
-export const EMBEDDED_BUILD_ID = '12aecd61e9f21ea97d241037bc3acdde3552e74ec9da33ee0a15badd867a79f3'
+export const EMBEDDED_GENERATION = 'f295a8687206'
+export const EMBEDDED_BUILD_ID = '0e4b5b5e6460378bcfbdf799641982ea91a9e9995e2c32bf5547ce67877a1646'
 
 const LINEAR_HELPER_PATH = decodeURIComponent(new URL('./linear-client.mjs', import.meta.url).pathname)
 const MANIFEST_PATH = decodeURIComponent(new URL('./build-manifest.json', import.meta.url).pathname)
@@ -1266,7 +1267,17 @@ async function runSubprocess(subprocessService, baseDir, argv, opts = {}) {
   const outcome = await handle.done
   const stdout = await handle.collected.stdout.readFrom(0)
   const stderr = await handle.collected.stderr.readFrom(0)
-  return { exitCode: outcome.exitCode, stdout: stdout.text, stderr: stderr.text }
+  // Collected output keeps the TAIL and flags the loss, so a caller that parses
+  // stdout as a whole document (the build manifest) can tell a truncated tail
+  // from the complete stream. Same names as the coordinator's runner.
+  return {
+    exitCode: outcome.exitCode,
+    stdout: stdout.text,
+    stderr: stderr.text,
+    stdoutTruncated: stdout.truncated === true || stdout.lossy === true,
+    stderrTruncated: stderr.truncated === true || stderr.lossy === true,
+    stdoutSpillPath: typeof stdout.spillPath === 'string' ? stdout.spillPath : null,
+  }
 }
 
 async function resolveExecutable(subprocessService, name) {
@@ -1283,6 +1294,10 @@ async function runBuildProbe(subprocessService, baseDir) {
   const cat = await resolveExecutable(subprocessService, 'cat')
   const manifestResult = await runSubprocess(subprocessService, baseDir, [cat, MANIFEST_PATH])
   let manifest = null
+  // A collected tail is not a document: name the loss instead of parsing it.
+  if (manifestResult.stdoutTruncated) {
+    return { probeName: 'linear-build-probe', graphMatches: false, mismatches: ['build-manifest.json read was truncated; the probe cannot treat a tail as the manifest'], manifest: null }
+  }
   try {
     manifest = JSON.parse(manifestResult.stdout)
   } catch {
@@ -1300,8 +1315,11 @@ async function runBuildProbe(subprocessService, baseDir) {
   for (const [relPath, expectedHash] of Object.entries(manifest.files ?? {})) {
     // The manifest's config slot tracks the public template, while the
     // installed preset carries the effective deployment config under its
-    // own name; hash the installed file for that slot.
-    const probePath = relPath === 'config.example.json' ? 'config.default.json' : relPath
+    // own name; the generated bundle manifest is installed as package.json.
+    // Hash the installed file for those two slots.
+    const probePath = relPath === 'config.example.json'
+      ? 'config.default.json'
+      : relPath === 'bundle.package.json' ? 'package.json' : relPath
     try {
       const result = await runSubprocess(subprocessService, baseDir, [shasum, '-a', '256', absPath(presetRoot, probePath)])
       const match = String(result.stdout).match(/^([0-9a-f]{64})\s+/m)
@@ -1337,11 +1355,20 @@ async function runBuildProbe(subprocessService, baseDir) {
 }
 
 const LINEAR_PLUGIN = {
+  // Same rule as the orchestrator row: the declaration must sit on the
+  // DEFAULT-EXPORTED object (the loader unwraps `exports.default` before it
+  // reads `inject`). Both services are hard requirements here — `makeFops`
+  // returns null without `fs`, so every WAL/outbox tool would throw forever,
+  // and every `tool()` registration throws without `tools`. Declaring them makes
+  // the row wait for the provider instead of racing it, and turns a missing
+  // provider into a visible "waiting for X". `subprocess`/`sandbox` stay
+  // captured per-call-checked: their absence is an actionable error and a
+  // fail-closed refusal, never a silent downgrade.
+  inject: ['fs', 'tools'],
   apply(ctx) {
     const subprocess = ctx.get('subprocess')
-    const credentials = ctx.get('credentials')
     const fs = ctx.get('fs')
-    const sandboxPolicy = ctx.get('sandboxPolicy')
+    const sandbox = ctx.get('sandbox')
 
     function assertCallingAgent(exec) {
       if (exec?.agent === undefined) throw new Error('This tool requires a calling agent.')
@@ -1354,6 +1381,14 @@ const LINEAR_PLUGIN = {
     }
 
     async function transport(request, exec, baseDir) {
+      // Resolve the credentials SERVICE per operation, never once in apply.
+      // `dsh-credentials-local` reaches the active state only after its async
+      // init (owner-mode stat, file read, watcher); a preset row may be applied
+      // before that, and a value captured then stays undefined for the life of
+      // the mount — every Linear call would then report the key as unset while
+      // it sits in the managed store. Re-reading the seam per call also picks
+      // up a provider that is replaced later.
+      const credentials = ctx.get('credentials')
       const resolved = credentials !== undefined ? await credentials.resolve('LINEAR_API_KEY') : null
       const token = resolved !== null && typeof resolved === 'object' && 'value' in resolved ? resolved.value : resolved
       if (!token || !String(token).trim()) {
@@ -1398,8 +1433,25 @@ const LINEAR_PLUGIN = {
         return await fs.resolve(p, { cwd: pathutil.normalize(baseDir) })
       }
       // Shared with the orchestrator facet through the core: one policy seam,
-      // no second implementation to drift.
-      const checkedMutationPath = autoresearchCore.makeMutationGate({ fs, sandboxPolicy, pathutil, baseDir, exec })
+      // no second implementation to drift. Both facets hand the service over
+      // as a getter so a row that applied before the provider was active
+      // cannot pin the "no policy composed" answer.
+      const checkedMutationPath = autoresearchCore.makeMutationGate({ fs, sandboxPolicy: () => ctx.get('sandboxPolicy'), pathutil, baseDir, exec })
+      // Resolve the CALLING session's policy and cancellation once per fops
+      // instance. Omitting either from a write makes DSH fall back to the
+      // deployment default, which is the wrong boundary for a child tool call.
+      const resolvePolicy = harnessAdapters.policyResolver(() => ctx.get('sandboxPolicy'), exec?.agent?.session)
+      const callSignal = exec?.signal
+      const runCommand = async (argv, options = {}) => await harnessAdapters.runPolicyCommand({
+        subprocess,
+        sandbox,
+        policy: options.policy ?? resolvePolicy(),
+        signal: options.signal ?? callSignal,
+        argv,
+        cwd: options.cwd ?? pathutil.normalize(baseDir),
+        ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
+        what: options.what ?? 'command',
+      })
       return {
         readJson: async (p) => {
           let text
@@ -1430,27 +1482,32 @@ const LINEAR_PLUGIN = {
           }
         },
         statInfo: async (p) => await fs.stat(await targetOf(p)),
-        writeJson: async (p, value, expected) => await fs.writeText(await targetOf(p), JSON.stringify(value, null, 2) + '\n', expected),
+        // Binary reads go through the fs Definition's byte primitive. Without
+        // it, evidence hashing fell back to readText, which rejects binary
+        // (FS_NOT_TEXT), so an existing `.pdf/.png/...` artifact whose hash
+        // matched was reported `missing`.
+        readBytes: async (p, maxBytes) => {
+          if (typeof fs.readBytes !== 'function') throw new Error('READ_BYTES_UNAVAILABLE')
+          return await fs.readBytes(await targetOf(p), undefined, maxBytes)
+        },
+        writeJson: async (p, value, expected) => await fs.writeText(await targetOf(p), JSON.stringify(value, null, 2) + '\n', expected, callSignal, resolvePolicy()),
         ensureDir: async (p) => {
-          if (subprocess === undefined) throw new Error('subprocess service unavailable; cannot create Linear sync directory')
           const target = await checkedMutationPath(p)
-          const mkdir = await subprocess.resolveExecutable('/bin/mkdir')
-          const result = await runSubprocess(subprocess, baseDir, [mkdir, '-p', target])
-          if (result.exitCode !== 0) throw new Error('mkdir failed for ' + target + ': ' + result.stderr.slice(-400))
+          const mkdir = await resolveExecutable(subprocess, '/bin/mkdir')
+          const result = await runCommand([mkdir, '-p', target], { what: 'mkdir', graceMs: 30000 })
+          if (result.exitCode !== 0) throw new Error(harnessAdapters.describeCommandFailure(result, 'mkdir failed for ' + target))
         },
         remove: async (p) => {
-          // The `fs` service Definition exposes no remove operation (0.1.5
-          // FileSystem: resolve/stat/lstat/read*/writeText/editText/listDir —
-          // no remove), and the sandboxed backend does not add one. A backend
-          // that DOES offer the primitive is preferred; otherwise deletion goes
-          // through the subprocess path, and either way the sandbox policy is
+          // The `fs` service Definition exposes no remove operation, and the
+          // sandboxed backend does not add one. A backend that DOES offer the
+          // primitive is preferred; otherwise deletion goes through the
+          // confined subprocess path, and either way the sandbox policy is
           // consulted first.
           const target = await checkedMutationPath(p)
           if (typeof fs.remove === 'function') return await fs.remove(await targetOf(p))
-          if (subprocess === undefined) throw new Error('subprocess service unavailable; cannot remove ' + String(p))
-          const rm = await subprocess.resolveExecutable('/bin/rm')
-          const result = await runSubprocess(subprocess, baseDir, [rm, '-f', target])
-          if (result.exitCode !== 0) throw new Error('rm failed for ' + target + ': ' + result.stderr.slice(-400))
+          const rm = await resolveExecutable(subprocess, '/bin/rm')
+          const result = await runCommand([rm, '-f', target], { what: 'remove', graceMs: 10000 })
+          if (result.exitCode !== 0) throw new Error(harnessAdapters.describeCommandFailure(result, 'rm failed for ' + target))
         },
       }
     }
@@ -1470,10 +1527,9 @@ const LINEAR_PLUGIN = {
     }
 
     function registerTool(definition) {
-      if (typeof harness !== 'undefined' && harness && typeof harness.defineTool === 'function' && typeof harness.registerTool === 'function') {
-        harness.registerTool(ctx, harness.defineTool(definition))
-        return
-      }
+      // The raw registry is the RC2 call: `harness-adapters.mjs` exports no
+      // defineTool/registerTool, and DSH's own `defineTool` takes value specs
+      // rather than this already-built JSON Schema.
       const tools = ctx.get('tools')
       if (tools === undefined) throw new Error('tools registry unavailable')
       tools.register(definition)
@@ -1561,7 +1617,10 @@ const LINEAR_PLUGIN = {
         description,
         parameters: generated,
         output: {
-          schema: { oneOf: [{ type: 'object' }, { type: 'string' }] },
+          // `null` is in the union because the wrapper below turns an
+          // `undefined` handler result into `null`, and DSH validates this
+          // schema on every success.
+          schema: { oneOf: [{ type: 'object' }, { type: 'string' }, { type: 'null' }] },
           render(_args, value) {
             const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
             return [{ type: 'text', text }]
@@ -2036,18 +2095,25 @@ const LINEAR_PLUGIN = {
       return await executeLinear('searchIssues', { term: args.term }, exec, baseDirOf(exec, args))
     })
 
-    tool('linear_create_comment', 'Post a comment on a Linear issue. Pass idempotencyMarker to make posting idempotent: when a comment already contains the marker, the call skips creation and returns the existing comment (revision-protocol replay converges without duplicates).', null, async (args, exec) => {
+    // Shared operation body: the tool registration below and the
+    // autoresearchLinear facet service are two consumers of this ONE
+    // implementation, so the tool contract and the cross-facet call cannot
+    // drift into two behaviors.
+    async function createCommentOperation({ exec, baseDir, issueId, ...args }) {
       assertCoordinator(exec)
-      const baseDir = baseDirOf(exec, args)
       if (typeof args.idempotencyMarker === 'string' && args.idempotencyMarker.trim()) {
-        const existing = await linearCore.listComments(args.id, (request) => transport(request, exec, baseDir), { maxPages: 20 })
+        const existing = await linearCore.listComments(issueId, (request) => transport(request, exec, baseDir), { maxPages: 20 })
         const hit = (existing.comments ?? []).find((comment) => String(comment.body ?? '').includes(args.idempotencyMarker))
         if (hit) {
           return { ok: true, skipped: true, commentId: hit.id, reason: 'an idempotent comment with the marker already exists' }
         }
       }
-      const result = await executeLinear('createComment', { id: args.id, body: args.body }, exec, baseDir)
+      const result = await executeLinear('createComment', { id: issueId, body: args.body }, exec, baseDir)
       return { ok: true, ...result, skipped: false }
+    }
+
+    tool('linear_create_comment', 'Post a comment on a Linear issue. Pass idempotencyMarker to make posting idempotent: when a comment already contains the marker, the call skips creation and returns the existing comment (revision-protocol replay converges without duplicates).', null, async (args, exec) => {
+      return await createCommentOperation({ ...args, exec, baseDir: baseDirOf(exec, args), issueId: args.id })
     })
 
     // ── Linear Current Node Context (plan §7) ──────────────────────────────
@@ -2083,10 +2149,12 @@ const LINEAR_PLUGIN = {
           continue
         }
         let localHash = null
+        let unreadable = false
+        let abs = null
         try {
           // Traversal-safe resolution + byte-first hashing (plan §9: hash
           // bytes first; text decode only when text inspection is needed).
-          const abs = pathutil.resolveInside(baseDir, value)
+          abs = pathutil.resolveInside(baseDir, value)
           const binary = /\.(pdf|png|jpe?g|gif|gz|zip|bin)$/i.test(value)
           if (binary && typeof fops.readBytes === 'function') {
             const bytes = await fops.readBytes(abs, 64 * 1024 * 1024)
@@ -2095,20 +2163,30 @@ const LINEAR_PLUGIN = {
             localHash = autoresearchCore.sha256Text(await fops.readText(abs))
           }
         } catch {
+          // An artifact that EXISTS but cannot be hashed — larger than the read
+          // cap, unreadable, or a refused target — is not an absent one. Calling
+          // it `missing` reports a present artifact as gone; `unverified` states
+          // exactly what was established.
+          unreadable = true
           localHash = null
         }
         let status
-        if (localHash === null) status = 'missing'
-        else if (hash) status = localHash === hash ? 'verified' : 'unverified'
+        if (localHash === null) {
+          status = 'missing'
+          if (unreadable && abs !== null && typeof fops.statInfo === 'function') {
+            try { if (await fops.statInfo(abs) !== undefined) status = 'unverified' } catch { status = 'missing' }
+          }
+        } else if (hash) status = localHash === hash ? 'verified' : 'unverified'
         else status = 'unverified'
         out.push({ ref: value, status })
       }
       return out
     }
 
-    tool('linear_get_node_context', 'Coordinator-only, REQUIRED intake for Linear-backed work (plan §7.4): reconstructs the node\'s Current Node Context from the Linear issue description, comments, and relations. Reconstructs from Linear alone when local state.json is absent. Returns a compact structured NodeWorkContext plus readable Markdown; evidence references carry integrity status verified/unverified/missing without blocking. A missing or invalid owned block returns context-missing (repair it with linear_update_node_context before node work); a Linear outage returns a structured linear-unavailable pause result.', null, async (args, exec) => {
+    // Shared operation body: the tool registration below and the
+    // autoresearchLinear facet service call this ONE implementation.
+    async function readNodeContextOperation({ exec, baseDir, ...args }) {
       assertCoordinator(exec)
-      const baseDir = baseDirOf(exec, args)
       const issueId = String(args.issueId ?? '').trim()
       if (!issueId) throw new Error('issueId is required')
       let snapshot
@@ -2178,11 +2256,17 @@ const LINEAR_PLUGIN = {
       }
       if (!contextBlock.ok) result.repairHint = 'No valid owned Current Node Context block: repair it with linear_update_node_context from the latest verified Linear comments and the node contract before any node work starts (plan §7.4).'
       return result
+    }
+
+    tool('linear_get_node_context', 'Coordinator-only, REQUIRED intake for Linear-backed work (plan §7.4): reconstructs the node\'s Current Node Context from the Linear issue description, comments, and relations. Reconstructs from Linear alone when local state.json is absent. Returns a compact structured NodeWorkContext plus readable Markdown; evidence references carry integrity status verified/unverified/missing without blocking. A missing or invalid owned block returns context-missing (repair it with linear_update_node_context before node work); a Linear outage returns a structured linear-unavailable pause result.', null, async (args, exec) => {
+      return await readNodeContextOperation({ ...args, exec, baseDir: baseDirOf(exec, args) })
     })
 
-    tool('linear_update_node_context', 'Coordinator-only: update the issue\'s owned Current Node Context block through the plan §7.6 write path — fresh read, expected-digest CAS (a concurrent change returns LINEAR_CONTEXT_CONCURRENT with the live state instead of overwriting), user text outside the block preserved, crash-safe recovery cache + WAL/outbox intent, owned-block-only description update, structural read-back, digest confirmation. Pass expectedContextDigest from a fresh linear_get_node_context (empty string when initializing a block that does not exist yet).', null, async (args, exec) => {
+    // Shared operation body: the tool registration below and the
+    // autoresearchLinear facet service call this ONE implementation (fresh
+    // read, expected-digest CAS, owned-block upsert, structural read-back).
+    async function updateNodeContextOperation({ exec, baseDir, ...args }) {
       assertCoordinator(exec)
-      const baseDir = baseDirOf(exec, args)
       const issueId = String(args.issueId ?? '').trim()
       const projectId = String(args.projectId ?? '').trim()
       const nodeId = String(args.nodeId ?? '').trim()
@@ -2265,11 +2349,16 @@ const LINEAR_PLUGIN = {
         await fops.writeJson(recordPath, retry)
         throw error
       }
+    }
+
+    tool('linear_update_node_context', 'Coordinator-only: update the issue\'s owned Current Node Context block through the plan §7.6 write path — fresh read, expected-digest CAS (a concurrent change returns LINEAR_CONTEXT_CONCURRENT with the live state instead of overwriting), user text outside the block preserved, crash-safe recovery cache + WAL/outbox intent, owned-block-only description update, structural read-back, digest confirmation. Pass expectedContextDigest from a fresh linear_get_node_context (empty string when initializing a block that does not exist yet).', null, async (args, exec) => {
+      return await updateNodeContextOperation({ ...args, exec, baseDir: baseDirOf(exec, args) })
     })
 
-    tool('linear_post_evidence_event', 'Coordinator-only: post one idempotent linear-evidence-event comment for a decision-relevant milestone (plan §7.3) through the WAL/outbox. Replays with the same event digest are deduplicated by marker — repeated projection creates no duplicate comments. Evidence comments support the current block; they are not a substitute for it.', null, async (args, exec) => {
+    // Shared operation body: the tool registration below and the
+    // autoresearchLinear facet service call this ONE implementation.
+    async function postEvidenceEventOperation({ exec, baseDir, ...args }) {
       assertCoordinator(exec)
-      const baseDir = baseDirOf(exec, args)
       const issueId = String(args.issueId ?? '').trim()
       const projectId = String(args.projectId ?? '').trim()
       const nodeId = String(args.nodeId ?? '').trim()
@@ -2305,11 +2394,24 @@ const LINEAR_PLUGIN = {
         await fops.writeJson(recordPath, retry)
         throw error
       }
+    }
+
+    tool('linear_post_evidence_event', 'Coordinator-only: post one idempotent linear-evidence-event comment for a decision-relevant milestone (plan §7.3) through the WAL/outbox. Replays with the same event digest are deduplicated by marker — repeated projection creates no duplicate comments. Evidence comments support the current block; they are not a substitute for it.', null, async (args, exec) => {
+      return await postEvidenceEventOperation({ ...args, exec, baseDir: baseDirOf(exec, args) })
     })
 
-    tool('linear_update_issue', "Update a Linear issue's state (stateId from linear_workspace_metadata).", null, async (args, exec) => {
+    // Shared operation body: the tool registration below and the
+    // autoresearchLinear facet service call this ONE implementation.
+    async function updateIssueStateOperation({ exec, baseDir, issueId, stateId, stateName, resolveByName }) {
       assertCoordinator(exec)
-      return await executeLinear('updateIssue', { id: args.id, stateId: args.stateId }, exec, baseDirOf(exec, args))
+      const targetStateId = resolveByName
+        ? await resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName)
+        : stateId
+      return await executeLinear('updateIssue', { id: issueId, stateId: targetStateId }, exec, baseDir)
+    }
+
+    tool('linear_update_issue', "Update a Linear issue's state (stateId from linear_workspace_metadata).", null, async (args, exec) => {
+      return await updateIssueStateOperation({ exec, baseDir: baseDirOf(exec, args), issueId: args.id, stateId: args.stateId })
     })
 
     // ── project mode (plan §3 C1–C2, §4.5 spec projection) ────────────────
@@ -2373,6 +2475,95 @@ const LINEAR_PLUGIN = {
       const baseDir = baseDirOf(exec, args)
       return await runBuildProbe(subprocess, baseDir)
     })
+
+    // Resolve a workspace state NAME to a team-scoped state id for the
+    // autoresearchLinear facet's updateIssueState. The individual tool keeps its
+    // explicit-stateId contract; only the facet resolves names, because
+    // close_node's default is the semantic "Done" state rather than an id the
+    // coordinator had to hand-carry.
+    async function resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName) {
+      if (typeof stateId === 'string' && stateId.trim()) return stateId.trim()
+      const wanted = typeof stateName === 'string' && stateName.trim() ? stateName.trim() : 'Done'
+      const remote = await executeLinear('getIssue', { id: issueId }, exec, baseDir)
+      if (remote && typeof remote === 'object' && remote.error) throw new Error(remote.error)
+      const snapshot = remote?.issue ?? remote
+      if (!snapshot?.id) throw Object.assign(new Error('Linear issue was not found: ' + issueId), { code: 'LINEAR_NOT_FOUND' })
+      if (typeof snapshot.archivedAt === 'string' && snapshot.archivedAt || snapshot.trashed === true) throw Object.assign(new Error('Linear issue is archived or trashed'), { code: 'LINEAR_ISSUE_UNAVAILABLE' })
+      const metadata = await executeLinear('workspaceMetadata', {}, exec, baseDir)
+      if (metadata && typeof metadata === 'object' && metadata.error) throw new Error(metadata.error)
+      const teamId = snapshot.team?.id ?? ''
+      const teams = (Array.isArray(metadata.teams) ? metadata.teams : []).filter((team) => !teamId || team.id === teamId)
+      const candidates = teams.flatMap((team) => (Array.isArray(team.states) ? team.states : []).map((state) => ({ ...state, teamId: team.id })))
+      const wantedLower = wanted.toLowerCase()
+      let matches = candidates.filter((state) => String(state.name ?? '').toLowerCase() === wantedLower)
+      // "Done" is the semantic completed state; a workspace that names it
+      // "Completed" must still resolve instead of failing a close on wording.
+      if (matches.length === 0 && (wantedLower === 'done' || wantedLower === 'completed')) {
+        matches = candidates.filter((state) => String(state.type ?? '').toLowerCase() === 'completed')
+      }
+      const unique = [...new Map(matches.map((state) => [state.id, state])).values()]
+      if (unique.length === 1) return unique[0].id
+      const available = candidates.map((state) => state.name + ' [' + state.type + ']').join(', ')
+      if (unique.length === 0) {
+        throw Object.assign(new Error('Linear state "' + wanted + '" was not found' + (teamId ? ' for the issue\'s team' : '') + '. Available states: ' + (available || '(none)') + '. Pass stateId from linear_workspace_metadata instead.'), { code: 'LINEAR_STATE_NOT_FOUND' })
+      }
+      throw Object.assign(new Error('Linear state resolution for "' + wanted + '" is ambiguous (' + unique.map((state) => state.name).join(', ') + '). Pass stateId from linear_workspace_metadata instead.'), { code: 'LINEAR_STATE_AMBIGUOUS' })
+    }
+
+    // ── cross-facet service: autoresearchLinear (spec §2C) ────────────────
+    // The orchestrator facet consumes this LAZILY at tool-call time (`ctx.get`),
+    // never in apply: a mount-order capture can stay undefined forever. This
+    // provider lives inside the composition's isolated `autoresearch` group
+    // realm, so the service is scoped to this preset and never process-global.
+    // Each method calls the ONE internal operation its tool registration calls;
+    // tool behavior is unchanged.
+    function serviceInput(method, input) {
+      const value = util.isPlainObject(input) ? input : {}
+      if (value.exec === undefined || value.exec?.agent === undefined) throw new Error('autoresearchLinear.' + method + ': exec with a calling agent is required.')
+      if (typeof value.baseDir !== 'string' || !value.baseDir.trim()) throw new Error('autoresearchLinear.' + method + ': baseDir (the calling workspace root) is required.')
+      return value
+    }
+    function serviceNode(method, value) {
+      const projectId = String(value.projectId ?? '').trim()
+      const nodeId = String(value.nodeId ?? '').trim()
+      if (!projectId || !nodeId) throw new Error('autoresearchLinear.' + method + ': projectId and nodeId are required.')
+      return { projectId, nodeId }
+    }
+    function serviceIssue(method, value) {
+      const issueId = String(value.issueId ?? '').trim()
+      if (!issueId) throw new Error('autoresearchLinear.' + method + ': issueId is required. Resolve the node\'s Linear issue id from the project journal (state.nodes[nodeId].issueId) and pass it.')
+      return issueId
+    }
+    const autoresearchLinearApi = Object.freeze({
+      async readNodeContext(input) {
+        const value = serviceInput('readNodeContext', input)
+        const { projectId, nodeId } = serviceNode('readNodeContext', value)
+        return await readNodeContextOperation({ ...value, projectId, nodeId, issueId: serviceIssue('readNodeContext', value) })
+      },
+      async updateNodeContext(input) {
+        const value = serviceInput('updateNodeContext', input)
+        const { projectId, nodeId } = serviceNode('updateNodeContext', value)
+        return await updateNodeContextOperation({ ...value, projectId, nodeId, issueId: serviceIssue('updateNodeContext', value) })
+      },
+      async createComment(input) {
+        const value = serviceInput('createComment', input)
+        return await createCommentOperation({ ...value, issueId: serviceIssue('createComment', value) })
+      },
+      async updateIssueState(input) {
+        const value = serviceInput('updateIssueState', input)
+        return await updateIssueStateOperation({ ...value, issueId: serviceIssue('updateIssueState', value), resolveByName: true })
+      },
+      async postEvidenceEvent(input) {
+        const value = serviceInput('postEvidenceEvent', input)
+        const { projectId, nodeId } = serviceNode('postEvidenceEvent', value)
+        return await postEvidenceEventOperation({ ...value, projectId, nodeId, issueId: serviceIssue('postEvidenceEvent', value) })
+      },
+    })
+    // The real loader context exposes `provide`; the external test harnesses
+    // pass a plain get() stub. A missing `provide` means "not mounted by the
+    // loader", not a downgrade — the orchestrator fails closed when it needs
+    // the facet and it is absent.
+    if (typeof ctx.provide === 'function') ctx.provide('autoresearchLinear', autoresearchLinearApi)
 
     return undefined
   },

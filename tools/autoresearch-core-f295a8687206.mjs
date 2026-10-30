@@ -1476,6 +1476,9 @@ export function validatePlan(plan, opts = {}) {
   if (!rawProject) {
     errors.push('plan.projectContract must be an object.')
   } else {
+    // Every exposed path is tracked once: a path may be named by exactly one
+    // contract entry (deliverable or diagnostic mapping), never twice.
+    const exposedPaths = new Set()
     const unknownProject = Object.keys(rawProject).filter((key) => !['goal', 'deliverables', 'acceptance', 'test', 'wordBudget', 'rebuildable', 'diagnosticMappings'].includes(key))
     if (unknownProject.length > 0) errors.push('projectContract carries unknown fields: ' + unknownProject.join(', ') + '.')
     if (!isNonEmptyString(rawProject.goal)) errors.push('projectContract.goal must be a non-empty string.')
@@ -1484,7 +1487,12 @@ export function validatePlan(plan, opts = {}) {
     } else {
       for (const entry of rawProject.deliverables) {
         const parsed = parseDeliverableSpec(entry)
-        if (!parsed.ok) errors.push('projectContract.deliverables: ' + parsed.error)
+        if (!parsed.ok) { errors.push('projectContract.deliverables: ' + parsed.error); continue }
+        if (exposedPaths.has(parsed.path)) {
+          errors.push('projectContract.deliverables: duplicate path "' + parsed.path + '" — each project file is exposed exactly once; labels/notes do not create a second exposure.')
+          continue
+        }
+        exposedPaths.add(parsed.path)
       }
     }
     if (!Array.isArray(rawProject.acceptance) || rawProject.acceptance.length === 0) {
@@ -1510,6 +1518,11 @@ export function validatePlan(plan, opts = {}) {
           return
         }
         const dest = String(entry.destinationPath).trim()
+        if (exposedPaths.has(dest)) {
+          errors.push('projectContract.diagnosticMappings[' + index + ']: destinationPath "' + dest + '" is already exposed once — every project file appears in the publish set exactly once.')
+        } else {
+          exposedPaths.add(dest)
+        }
         if (!isSafeRelFilePath(dest) || !dest.startsWith('audit/') || dest.length <= 'audit/'.length) {
           errors.push('projectContract.diagnosticMappings[' + index + ']: destinationPath must be a safe relative path under audit/.')
         }
@@ -2077,6 +2090,12 @@ const RECORD_DEFINITIONS = {
     ['outputHash', 'nonEmptyString', true],
     ['artifact', 'object', true],
     ['finalBuild', 'nullableObject', true],
+    // The acceptance tool's OWN strict build of the accepted source, kept
+    // separate from finalBuild on purpose: finalBuild binds the bytes the
+    // coordinator actually accepted in the run directory, while this record
+    // describes the scratch verification build (it never overwrites those
+    // artifacts). Fields are present only for what the build produced.
+    ['verificationBuild', 'nullableObject', true],
     ['artifactFormat', 'nonEmptyString', true],
     ['issuedAt', 'nonEmptyString', true],
     ['issuedBy', 'nonEmptyString', true],
@@ -2355,7 +2374,13 @@ export function makeRecord(kind, fields) {
 
 const closedToolObject = (properties, required = []) => ({ type: 'object', additionalProperties: false, properties, ...(required.length ? { required } : {}) })
 const closedToolObjectArray = (properties, required = []) => ({ type: 'array', items: closedToolObject(properties, required) })
-const stringMapSchema = () => ({ type: 'object', additionalProperties: { type: 'string' } })
+// Dynamic maps are OPEN objects. DSH 0.2.x enforces a closed schema subset in
+// which `additionalProperties` must be a boolean and `patternProperties` does
+// not exist, so a typed value schema is not expressible; `false` would forbid
+// the caller's dynamic keys outright. Each use is therefore an explicitly
+// reviewed open object (TOOL_SCHEMA_OPEN_PATH_ALLOWLIST): the description
+// carries the value shape, and the core validates the content at execution.
+const stringMapSchema = () => ({ type: 'object', additionalProperties: true, description: 'String values keyed by a caller-supplied id.' })
 
 const TOOL_PARAM_TYPES = {
   string: () => ({ type: 'string' }),
@@ -2455,7 +2480,7 @@ const TOOL_PARAM_TYPES = {
     },
   }),
   stringMap: stringMapSchema,
-  stringArrayMap: () => ({ type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } } }),
+  stringArrayMap: () => ({ type: 'object', additionalProperties: true, description: 'Arrays of strings keyed by a caller-supplied id.' }),
   causalHoldArray: () => closedToolObjectArray({ blockedBy: { type: 'array', items: { type: 'string' } }, reason: { type: 'string' } }, ['blockedBy']),
   expectedCategoryArray: () => closedToolObjectArray({ category: { type: 'string' }, count: { type: 'integer' }, bytes: { type: 'integer' }, sha256: { type: 'string' }, extractor: { type: 'string' }, expectedNonEmpty: { type: 'boolean' } }, ['category', 'count', 'bytes', 'sha256']),
   commandCheckArray: () => closedToolObjectArray({ command: { type: 'string' }, cwd: { type: 'string' }, exitCode: { type: 'integer' }, stdoutHash: { type: 'string' }, stderrHash: { type: 'string' }, logHash: { type: 'string' }, envFacts: stringMapSchema() }),
@@ -2477,6 +2502,14 @@ const TOOL_PARAM_TYPES = {
     requiredRevisions: closedToolObjectArray({ id: { type: 'string' }, reason: { type: 'string' }, source: { type: 'string' }, affectedCriteria: { type: 'array', items: { type: 'string' } }, requiredChange: { type: 'string' } }, ['id']), remaining: closedToolObjectArray({ id: { type: 'string' }, text: { type: 'string' } }, ['id']), dependencies: closedToolObjectArray({ nodeId: { type: 'string' }, issueId: { type: 'string' }, relation: { type: 'string' }, why: { type: 'string' } }, ['nodeId']),
     nextAction: closedToolObject({ text: { type: 'string' }, owner: { type: 'string' }, expectedOutput: { type: 'string' }, acceptanceCheck: { type: 'string' } }, ['text']), evidenceRefs: closedToolObjectArray({ ref: { type: 'string' }, hash: { type: 'string' }, kind: { type: 'string' } }, ['ref']), watermark: { type: 'string' }, lastVerified: closedToolObject({ at: { type: 'string' }, contextDigest: { type: 'string' } }),
   }),
+  // Closed evidence-event payload for close_node: the type is validated against
+  // EVIDENCE_EVENT_TYPES at execution, so no open object is needed here.
+  evidenceEvent: () => closedToolObject({
+    type: { type: 'string', description: 'Closed evidence event type (node-claimed, acceptance-passed, integration-verified, project-republished, …); the core rejects an unknown type.' },
+    summary: { type: 'string', description: 'One-sentence summary of the decision-relevant milestone (plan §7.3).' },
+    evidence: { type: 'array', items: { type: 'string' }, description: 'Evidence references: artifact paths, output hashes, receipt hashes, source URLs, or Linear identifiers.' },
+    at: { type: 'string', description: 'ISO-8601 event time. Defaults to the acceptance receipt issuedAt so the event marker is stable across retries (never the current clock).' },
+  }, ['type', 'summary']),
   coordinatorObjectArray: () => ({ type: 'array', items: { type: 'object', additionalProperties: true } }),
   coordinatorObject: () => ({ type: 'object', additionalProperties: true }),
 }
@@ -2484,7 +2517,6 @@ const TOOL_PARAM_TYPES = {
 export const TOOL_SCHEMA_OPEN_PATH_ALLOWLIST = Object.freeze({
   'autoresearch_init_run.config': 'Run configuration accepts installed preset extensions and is normalized by the configuration loader.',
   'autoresearch_dependency_preflight.config': 'Preflight configuration accepts installed role-profile extensions before normalization.',
-  'autoresearch_node_transition.receipt': 'Transition receipts are a union of canonical receipt kinds selected by the transition.',
   'autoresearch_project_status.linearIssues[]': 'Linear issue records are external API payloads whose selected fields vary by transport version.',
   'linear_plan_relations.issueByNode': 'Dynamic node keys map to external Linear issue records with transport-version-specific fields.',
   'linear_sync_plan_relations.issueByNode': 'Dynamic node keys map to external Linear issue records with transport-version-specific fields.',
@@ -2503,6 +2535,12 @@ export const TOOL_SCHEMA_OPEN_PATH_ALLOWLIST = Object.freeze({
   'linear_sync_plan_relations.plan': 'Relation synchronization accepts the coordinator plan payload after runtime validation.',
   'autoresearch_parse_ranking.blindPacket.anonymizedToOriginal': 'Label maps have dynamic anonymized-label keys bound by the blind-packet digest.',
   'autoresearch_parse_ranking.blindPacket.originalToAnonymized': 'Label maps have dynamic original-candidate keys bound by the blind-packet digest.',
+  'autoresearch_anonymize_candidates.candidatePaths': 'Candidate-id keyed path overrides: the key set is plan-derived, not schema-derivable, and the core validates every value is a string before use.',
+  'autoresearch_project_status.cursor': 'Node-id keyed arrays of Linear comment ids: the node set is plan-derived and the core validates each value is an array of non-empty strings.',
+  'autoresearch_record_acceptance.commandChecks[].envFacts': 'Environment facts captured per command check from the observed child process; names and values are runtime data and are validated on intake.',
+  'autoresearch_candidate_eligibility.candidatePaths': 'Candidate-id keyed path overrides mirroring the anonymize surface; keys are plan-derived and the core validates string values after intake.',
+  'autoresearch_coverage_validate.nodeOutputs': 'Node-id keyed paths to each node-output.json: the node set is plan-derived and the core validates every value as a safe relative path.',
+  'autoresearch_tex_final_check.nodeOutputs': 'Node-id keyed paths to each node-output.json for the TeX closure check; the node set is plan-derived and validated by the core before use.',
 })
 
 export const TOOL_PARAMETER_DEFINITIONS = {
@@ -2721,7 +2759,6 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["causalHolds", "causalHoldArray", false, ""],
       ["leaseId", "string", false, "Claim lease identifier."],
       ["runDir", "string", false, "Focused run directory."],
-      ["receipt", "coordinatorObject", false, ""],
       ["contextDigest", "string", false, "SHA-256 digest of the Linear issue's Current Node Context block, freshly read through linear_get_node_context. Required for claim/complete/retry on Linear-bound projects (plan §7.4)."],
       ["baseDir", "string", false, "Workspace root."],
     ],
@@ -2755,6 +2792,14 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["texMode", "string", false, "fragment (default) or standalone."],
       ["declared", "declared", false, "Declared needs."],
       ["templatePath", "string", false, "Frozen project template path (workspace-relative) for fragment mode."],
+    ],
+  },
+  autoresearch_tex_style_check: {
+    params: [
+      ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
+      ["projectId", "string", false, "Optional AutoResearch project id: the check then uses every declared template and package in the approved plan."],
+      ["templatePath", "string", false, "Optional explicit frozen template path (workspace-relative) to compile."],
+      ["packages", "stringArray", false, "Optional extra LaTeX packages the project style requires."],
     ],
   },
   autoresearch_candidate_eligibility: {
@@ -2797,6 +2842,14 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["currentState", "string", false, "Current integration phase (default waiting_for_nodes)."],
       ["nodeStates", "integrationNodeStateArray", false, "[{nodeId, contractDigest, outputHash, acceptanceHash}] for every non-integration node."],
       ["findings", "preflightFindingArray", false, "Preflight findings: {nodeId?, kind?, severity?, description}."],
+    ],
+  },
+  autoresearch_publish_preflight: {
+    params: [
+      ["projectId", "string", true, "Approved plan project id whose project-level publish closure is checked (required)."],
+      ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
+      ["runDir", "string", false, "Bound run directory to check. Defaults to the integration node's run directory recorded in the project journal."],
+      ["integrationInputDigest", "string", false, "Optional 64-hex current integration input digest, reported for freshness against the digest persisted in the project journal; never required for a read-only check."],
     ],
   },
   autoresearch_revision_request: {
@@ -3105,6 +3158,27 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["stateId", "string", false, "Optional initial state id."],
       ["estimate", "number", false, "Optional estimate."],
       ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
+    ],
+  },
+  // One close-out operation replacing the six-step Linear choreography (issue
+  // §7): context update with CAS retry, idempotent close comment, issue Done,
+  // project-republished evidence event, then the journal's `complete`
+  // transition. Non-Linear projects journal only and report linear:
+  // 'not-bound'. Every step is idempotent by construction so a partial close
+  // converges when re-called.
+  autoresearch_close_node: {
+    params: [
+      ["projectId", "string", true, "AutoResearch project id: the project whose journal records the node."],
+      ["nodeId", "string", true, "Focused node id to close."],
+      ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
+      ["runDir", "string", false, "Focused run directory. Defaults to the journal entry's runDir. Contract-bound runs must carry a CURRENT acceptance receipt; receipts are derived exactly as finalize derives them."],
+      ["contextDigest", "string", false, "Optional freshness cross-check: the SHA-256 digest of the node's Current Node Context block from a fresh linear_get_node_context. close_node still reads the live block to merge doneContext; a stale value is reported and the fresh digest is used (no stale digest is ever written against)."],
+      ["doneContext", "nodeContext", true, "The done-state Current Node Context update. Merged over the freshly read live block (partial updates are allowed), nodeId forced from nodeId, status forced to done, then normalized and rendered by the core — never a free-text description."],
+      ["evidence", "evidenceEvent", true, "The project-republished evidence event projected to the issue after it moves to Done: type, summary, optional evidence refs and ISO at. at defaults to the acceptance receipt issuedAt so the marker is stable across retries; the result names the source it used."],
+      ["commentBody", "string", false, "Optional close-comment body text. The receipt-digest idempotency marker is always appended as a line-start `Marker:` line, so a retried close converges on the comment it already posted."],
+      ["stateName", "string", false, "Linear state name to move the issue to. Defaults to Done; resolved from workspace metadata only when stateId is omitted."],
+      ["stateId", "string", false, "Team-scoped Linear state id; takes precedence over stateName."],
+      ["idempotencyMarker", "string", false, "Optional caller-supplied close-comment marker. Defaults to the receipt-digest marker; re-calling with the same value converges on the same comment."],
     ],
   },
   linear_build_probe: {
@@ -3539,6 +3613,14 @@ const EVIDENCE_EVENT_TITLES = Object.freeze({
 })
 
 export const EVIDENCE_COMMENT_MARKER_PREFIX = 'autoresearch-evidence:'
+
+// The node-close comment marker. Derived from the consolidated close receipt
+// digest (never from a clock), so a retried close converges on the comment it
+// already posted. It is a producer token, so it MUST appear in
+// AUTORESEARCH_COMMENT_MARKER below: that regex is also the human-vs-machine
+// filter, and an unlisted token would classify the preset's own close comment
+// as human input (raising LINEAR_CONTEXT_STALE on the next lifecycle read).
+export const CLOSE_COMMENT_MARKER_PREFIX = 'autoresearch-close:'
 
 export function isContextDigest(value) {
   return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value)
@@ -4222,7 +4304,7 @@ export function newerThan(candidate, baseline) {
 // would let a human comment that merely QUOTES a marker be swallowed as machine and
 // vanish from the node's context. Optional `Marker:` inside a line-start anchor keeps
 // both properties: produced comments are recognised, quoted ones stay human.
-const AUTORESEARCH_COMMENT_MARKER = /(^|\n)\s*(?:Marker:\s*)?autoresearch-(causal-event|causal|evidence|feedback-triage|scope-note|spec-block|node|project):/
+const AUTORESEARCH_COMMENT_MARKER = /(^|\n)\s*(?:Marker:\s*)?autoresearch-(close|causal-event|causal|evidence|feedback-triage|scope-note|spec-block|node|project):/
 
 export function reduceNodeContext(priorRaw, updates = {}) {
   const prior = normalizeContextState(priorRaw)
@@ -5008,8 +5090,14 @@ export function acceptanceReceipt(params) {
   // A nonzero compiler/test exit can never become PASS merely because an
   // output file exists (plan §4.3). The acceptance tool fails closed before
   // calling this; the receipt function enforces the same invariant.
-  if (isPlainObject(params.tex) && params.tex.clean !== true) {
-    throw new Error('Strict TeX validation is required for acceptance: ' + (Array.isArray(params.tex.errors) ? params.tex.errors.join('; ') : 'unclean build record'))
+  // Final document nodes must compile cleanly. CONTENT TeX nodes are accepted
+  // on the strict structural check plus project-context reference resolution:
+  // their artifact is a section of the one project document, and the single
+  // compile happens at the end (style/formatting fixed in one shot). A
+  // static-only record is never a bypass for a failed structure check.
+  const texStaticOnly = isPlainObject(params.tex) && params.tex.staticOnly === true && params.tex.staticOk === true && !(Array.isArray(params.tex.errors) && params.tex.errors.length > 0)
+  if (isPlainObject(params.tex) && params.tex.clean !== true && !texStaticOnly) {
+    throw new Error('TeX validation is required for acceptance: ' + (Array.isArray(params.tex.errors) ? params.tex.errors.join('; ') : 'unclean build record'))
   }
   const overall = acceptanceOverall(params.criteria)
   const payload = {
@@ -5033,6 +5121,12 @@ export function acceptanceReceipt(params) {
     // master + recorder + accepted PDF), or null when absent. Publish-time
     // rebuildable: true re-verifies every recorded hash.
     finalBuild: isPlainObject(params.finalBuild) ? params.finalBuild : null,
+    // The acceptance tool's own strict build of the accepted source in the
+    // owned scratch directory: { exitCode, logHash, flsHash, pdfHash,
+    // sourceDateEpoch? }. It is recorded SEPARATELY from finalBuild and never
+    // overwrites the run-directory artifacts, so the two hashes describe two
+    // different artifacts (issue §6).
+    verificationBuild: isPlainObject(params.verificationBuild) ? params.verificationBuild : null,
     artifactFormat: params.contract.artifactFormat,
     issuedAt: params.issuedAt ?? new Date().toISOString(),
     issuedBy: 'coordinator',
@@ -5156,6 +5250,27 @@ function stripLineComment(line) {
   return line
 }
 
+// ACTIVE TeX source: the text a scanner may treat as LIVE LaTeX. Verbatim-like
+// spans are masked first with the core's existing escape-aware masker
+// (`\verb`/`\verb*` spans, `verbatim`/`lstlisting` environments — and URL
+// payloads, whose `%` escapes are literal), then every `%` comment is cut by
+// the one comment rule (`stripTexComments`), and the masked spans are DROPPED
+// rather than restored: their content is literal typeset text, never a live
+// `\includegraphics`/`\input`/`\bibliography` command. This is the helper every
+// PUBLISH-CLOSURE scanner uses (issue §3), so a redline's
+// `% [REDLINE:REMOVED] \includegraphics{./figures/x.png}` quote and any
+// verbatim echo of a command need no editing to pass the closure.
+//
+// `texNeeds` deliberately composes differently (stripTexComments alone, which
+// KEEPS verbatim content): claimed dependency needs must still count a package
+// that appears only inside a verbatim listing, and that behavior is asserted by
+// the acceptance contract. Extracting LIVE references is the publish gate's
+// question, not the claimed-needs question.
+export function activeTexText(text) {
+  const { masked } = maskVerbatimSpans(String(text ?? ''))
+  return stripTexComments(masked).replace(/\u0000\d+\u0000/g, ' ')
+}
+
 export function texNeeds(text) {
   const needs = { packages: [], macros: [], inputs: [], graphics: [], bibliographies: [], shellEscape: [] }
   const source = stripTexComments(String(text))
@@ -5214,6 +5329,12 @@ export function validateTexOutput(text, opts = {}) {
   const declared = normalizeDeclared(opts.declared)
   // Contract-drift warnings: the hand-filled declared list vs the artifact's
   // derived declared (the scan). Both directions are drift, both are warnings.
+  // An EMPTY declared category is not drift at all: there is no contract
+  // assertion to drift from, the scan is authoritative by definition, and the
+  // derived list is recorded once in the receipt (`derivedDeclared`). Emitting
+  // one warning per used package/macro/input/graphics/bib there buries the
+  // signal in ~70 near-identical lines with no action attached (issue §10.2).
+  // A non-empty declared category still warns whenever it changes.
   const categories = [
     ['package', 'packages'],
     ['macro', 'macros'],
@@ -5222,8 +5343,9 @@ export function validateTexOutput(text, opts = {}) {
     ['bibliography', 'bibliographies'],
   ]
   for (const [label, key] of categories) {
-    const usedSet = new Set(used[key])
     const declaredSet = new Set(declared[key])
+    if (declaredSet.size === 0) continue
+    const usedSet = new Set(used[key])
     for (const name of usedSet) {
       if (!declaredSet.has(name)) warnings.push('Contract declared-list drift: used ' + label + ' "' + name + '" is not in the contract declared list (the scanner-derived declared list is authoritative; record it as derived declared).')
     }
@@ -6220,7 +6342,8 @@ export function jsonDeepEqual(a, b) {
  *
  * @param {object} deps
  * @param {object} deps.fs resolved `ctx.fs` (resolve + processPath required).
- * @param {object|undefined} deps.sandboxPolicy resolved `ctx.sandboxPolicy`.
+ * @param {object|Function|undefined} deps.sandboxPolicy resolved `ctx.sandboxPolicy`,
+ *   or a getter resolving it at each use (the race-free shape at a preset row).
  * @param {object} deps.pathutil the preset's pure path helper.
  * @param {string} deps.baseDir the calling tool's base directory.
  * @param {object|undefined} deps.exec the tool execution context (for its session).
@@ -6241,9 +6364,10 @@ export function makeMutationGate({ fs, sandboxPolicy, pathutil, baseDir, exec })
   }
 
   function sandboxFor() {
-    if (sandboxPolicy === undefined || typeof sandboxPolicy.resolve !== 'function') return null
+    const service = typeof sandboxPolicy === 'function' ? sandboxPolicy() : sandboxPolicy
+    if (service === undefined || typeof service.resolve !== 'function') return null
     try {
-      return sandboxPolicy.resolve(resolveRequest())
+      return service.resolve(resolveRequest())
     } catch {
       // An unresolvable policy is not an absent one: fail closed.
       return { mode: 'read-only', workspaceRoot: normalize(baseDir) }
