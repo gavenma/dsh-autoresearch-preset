@@ -49,6 +49,7 @@ built.judges.forEach((judge, index) => {
   assert.deepEqual(d, {
     judgePacketPath: 'pass_00/judge_' + String(index).padStart(2, 0) + '_candidates.md',
     judgePacketHash: judge.packetHash,
+    judgeMapHash: judge.mapHash,
     pass: 0,
     judge: index,
     judgeCount: 2,

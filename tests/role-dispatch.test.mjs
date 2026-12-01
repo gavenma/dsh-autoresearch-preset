@@ -1,18 +1,18 @@
-// RC5 role-dispatch port: DSH 0.2.1-rc.5 removed `subagents.start` and the
-// per-request `persona` / `toolFilter` fields. `autoresearch_run_role` must now
-// compose every role child through a dynamically registered Agent Preset and
-// start it with `ctx.subagents.startActivation`.
+// Role-dispatch port: DSH 0.2.2 flattened SubagentActivationSpec (the task
+// fields are top-level; the nested `request` is gone). `autoresearch_run_role`
+// composes every role child through a dynamically registered Agent Preset and
+// starts it with `ctx.subagents.startActivation`.
 //
 // What this pins, and why each case would have caught the breakage the mount
 // tests cannot see:
 //   1. the pure child-preset builder maps a resolved role onto shipped rows
 //      (persona + per-tool fs switches + web/jobs/search groups), derives the
 //      documented id shape, and reports unmapped names / group widenings;
-//   2. the role runner speaks ONLY the rc.5 request contract (no persona, no
-//      toolFilter, no request-level signal) and consumes the activation
+//   2. the role runner speaks ONLY the installed flat spec (no persona, no
+//      toolFilter, no request-level signal, no nested request) and consumes the activation
 //      { childId, result, dispose } contract, recording the actual route as
 //      null instead of fabricating it from a live child that no longer exists;
-//   3. a real app-boot against the installed rc.5 harness drives the MOUNTED
+//   3. a real app-boot against the installed 0.2.2 harness drives the MOUNTED
 //      preset's `autoresearch_run_role` tool: the host `agentPresets.register`
 //      is reachable from inside the mounting plugin, a role child preset is
 //      registered and selected, `startActivation` is called with the exact
@@ -30,7 +30,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
+import { findDshAnchor } from './helpers/dsh-anchor.mjs'
+import { TESTED_DSH_VERSION } from '../scripts/compat-baseline.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-manifest.json'), 'utf8'))
@@ -100,7 +101,7 @@ const { core, roleChildPresets } = createLibraries
   assert.equal(new Map(jobs.definition.plugins.map((row) => [row.id, row])).has('tool-jobs'), true)
 }
 
-// ── 2. the role runner speaks the rc.5 activation contract ──────────────────
+// ── 2. the role runner speaks the installed activation contract ─────────────
 {
   const roleRunner = source.makeRoleRunner({ pathutil: createLibraries.pathutil, util: createLibraries.util, core, previewLimit: 64 })
   const captured = []
@@ -113,6 +114,7 @@ const { core, roleChildPresets } = createLibraries
   const result = await roleRunner.runRole({
     role: 'research_author',
     task: 'write the artifact',
+    label: 'caller label',
     parent: { id: 'parent' },
     signal: new AbortController().signal,
     agentOptions: { provider: 'acme', model: 'alpha', maxTokens: 2048 },
@@ -123,10 +125,11 @@ const { core, roleChildPresets } = createLibraries
   assert.equal(captured.length, 1)
   const { request, context } = captured[0]
   assert.deepEqual(Object.keys(request).sort(), ['agentOptions', 'label', 'parent', 'prompt'], 'the request is exactly SubagentStartRequest: no persona/toolFilter/signal')
-  assert.equal(request.persona, undefined, 'the removed rc.2 persona field must never be sent')
-  assert.equal(request.toolFilter, undefined, 'the removed rc.2 toolFilter field must never be sent')
+  assert.equal(request.persona, undefined, 'the persona field is not part of the start request')
+  assert.equal(request.toolFilter, undefined, 'the toolFilter field is not part of the start request')
   assert.equal(request.signal, undefined, 'the activation spec owns cancellation; the request does not')
   assert.equal(request.parent.id, 'parent')
+  assert.equal(request.label, 'caller label', 'a caller label is preserved exactly')
   assert.equal(request.prompt[0].text, 'write the artifact')
   assert.ok(context.signal instanceof AbortSignal, 'cancellation travels in the activation spec')
   assert.equal(result.outcomeClass, 'success')
@@ -181,14 +184,14 @@ const { core, roleChildPresets } = createLibraries
   )
 }
 
-// ── 4. real app-boot: the mounted preset dispatches a real rc.5 child ───────
+// ── 4. real app-boot: the mounted preset dispatches a real 0.2.2 child ──────
 const workEarly = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-role-dispatch-rc5-'))
 // Isolate every durable harness write (sessions, profiles) from the live ~/.dsh.
 process.env.DSH_HOME = path.join(workEarly, 'home')
 process.env.DSH_AGENTS_HOME = path.join(workEarly, 'agents')
 
-const { anchor, version, modules } = findRc2Anchor()
-assert.match(version, /^0\.2\.1/, 'this test runs against the installed 0.2.1 harness, got ' + version)
+const { anchor, version, modules } = findDshAnchor()
+assert.equal(version, TESTED_DSH_VERSION, 'this test runs against the tested harness, got ' + version)
 const appBoot = await import(pathToFileURL(path.join(modules, 'dsh-app-boot', 'lib', 'index.js')).href)
 const { scopeOf } = await import(pathToFileURL(path.join(modules, 'dsh-scope', 'lib', 'index.js')).href)
 
@@ -222,16 +225,15 @@ try {
   const hostPlaneAgentRows = [
     'tool-bash', 'tool-pwsh', 'tool-jobs', 'tool-fs', 'tool-fs-search', 'skill-filesystem', 'tool-skill',
     'command-goal', 'tool-goal', 'plan-mode', 'compaction-basic', 'command-compact', 'tool-result-pruner',
-    'tool-subagent-control', 'tool-subagent-list-agents', 'tool-subagent', 'tool-subagent-fork',
+    'tool-subagent-control', 'tool-subagent', 'tool-subagent-fork',
     'workflow-ptc', 'tool-workflow', 'agent-instructions', 'tool-todo', 'tool-web',
   ]
   const declarationRow = { id: 'preset-research-declaration', name: path.join(root, 'tools', 'preset-declare.mjs') }
-  // The two HOST rows the shipped web profile supplies and this preset consumes:
-  // the preset registry itself, and the delegation model-selection settings row
-  // its `tool-subagent` row requires in the Host scope.
+  // The HOST row this preset consumes: the preset registry itself. 0.2.2's
+  // `modelSelection` does not require the model-selection settings row, so the
+  // dispatch is proven without it.
   const hostRows = [
     { id: 'agent-preset-registry', name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: 'research' } },
-    { id: 'subagent-model-selection-settings', name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings' },
   ]
   const patches = [
     ...layers,
@@ -310,7 +312,15 @@ try {
         })
       })
 
-      const executed = await ctx.tools.execute({
+      const executeTool = async (call) => {
+        const batch = await ctx.tools.execute({
+          calls: [{ id: call.callId, name: call.name, arguments: JSON.stringify(call.arguments) }],
+          agent: call.agent,
+          signal: call.signal,
+        })
+        return batch.results[0].result
+      }
+      const executed = await executeTool({
         callId: 'rolecheck-run-role',
         name: 'autoresearch_run_role',
         arguments: { role: 'research_author', task: 'Draft the artifact.', baseDir: workspace, maxAttempts: 1 },
@@ -328,20 +338,21 @@ try {
       assert.match(definition.plugins.find((row) => row.id === 'persona').config.prefix, /^You are a research author\./, 'the role markdown is the registered persona')
       assert.match(definition.plugins.find((row) => row.id === 'persona').config.prefix, /Response hygiene:/, 'the hygiene suffix is part of the same persona')
 
-      // (b) the activation spec is exactly the rc.5 contract, selecting that preset.
+      // (b) the activation spec is exactly the flat 0.2.2 contract, selecting that preset.
       assert.equal(activations.length, 1, 'exactly one startActivation call')
       const spec = activations[0]
-      assert.deepEqual(Object.keys(spec).sort(), ['delivery', 'label', 'provider', 'request', 'signal'])
+      assert.deepEqual(Object.keys(spec).sort(), ['agentPreset', 'delivery', 'label', 'parent', 'prompt', 'provider', 'signal'])
       assert.equal(spec.provider, 'spawn')
       assert.equal(spec.delivery, 'caller')
+      assert.equal(spec.label, 'autoresearch research_author', 'the fallback label names the role')
       assert.ok(spec.signal instanceof AbortSignal)
-      assert.equal(spec.request.agentPreset, definition.id, 'the activation selects the dynamic role preset by id')
-      assert.equal(spec.request.persona, undefined, 'the removed rc.2 persona field is gone from the activation request')
-      assert.equal(spec.request.toolFilter, undefined, 'the removed rc.2 toolFilter field is gone from the activation request')
-      assert.equal(spec.request.signal, undefined, 'cancellation arrives in the spec, not the request')
-      assert.equal(spec.request.prompt[0].text, 'Draft the artifact.', 'the unbound dispatch sends the caller task')
-      assert.equal(spec.request.parent.id, parentHandle.agent.id)
-      assert.equal(spec.request.agentOptions, undefined, 'an unconfigured role sends no route overrides')
+      assert.equal(spec.request, undefined, 'the 0.2.2 spec has no nested request')
+      assert.equal(spec.agentPreset, definition.id, 'the activation selects the dynamic role preset by id')
+      assert.equal(spec.persona, undefined, 'the removed rc.2 persona field is gone from the activation')
+      assert.equal(spec.toolFilter, undefined, 'the removed rc.2 toolFilter field is gone from the activation')
+      assert.equal(spec.prompt[0].text, 'Draft the artifact.', 'the unbound dispatch sends the caller task')
+      assert.equal(spec.parent.id, parentHandle.agent.id)
+      assert.equal(spec.agentOptions, undefined, 'an unconfigured role sends no route overrides')
 
       // (c) the child actually mounted: identity, composition, and tool confinement.
       assert.equal(children.length, 1, 'one child was published')
@@ -392,7 +403,7 @@ try {
         : undefined)
       const registrationsBefore = registeredPresets.length
       const activationsBefore = activations.length
-      const capped = await ctx.tools.execute({
+      const capped = await executeTool({
         callId: 'rolecheck-run-role-capped',
         name: 'autoresearch_run_role',
         arguments: { role: 'research_author', task: 'A different task.', baseDir: workspace, maxAttempts: 3 },
@@ -412,7 +423,7 @@ try {
   } finally {
     await ctx.fiber.dispose()
   }
-  console.log('role dispatch RC5 tests passed against ' + version + ' at ' + anchor)
+  console.log('role dispatch tests passed against ' + version + ' at ' + anchor)
 } finally {
   await fs.rm(workEarly, { recursive: true, force: true })
 }

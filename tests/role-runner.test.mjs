@@ -78,7 +78,7 @@ function makeRuns(script, options = {}) {
   const requests = []
   const contexts = []
   const disposals = []
-  // The DSH 0.2.1 activation contract: the seam returns
+  // The installed activation contract: the seam returns
   // { childId, result, dispose } — no `id`, no live `localAgent`.
   const startChild = async (request, context = {}) => {
     requests.push(request)

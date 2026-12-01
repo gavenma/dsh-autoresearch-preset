@@ -1,5 +1,5 @@
-// RC2 registration/admission regression: the installed preset must actually
-// MOUNT on the tested DSH line (0.2.1, currently 0.2.1-rc.5).
+// Registration/admission regression: the installed preset must actually MOUNT
+// on the tested DSH line (0.2.2-rc.5).
 //
 // The defect this pins: 0.2.0 registers a preset ONLY through an
 // `@deepseek-ai/dsh-agent-preset` row supplied by a profile BUNDLE layer. The
@@ -7,9 +7,9 @@
 // A file-hash check cannot detect that, so this test drives the real
 // app-boot/profile/resolution/registry path against the exact installed DSH.
 //
-// It also pins the 0.2.1 row shape: `toolFilter`/`backgroundMode` were removed
-// from `@deepseek-ai/dsh-tool-subagent`, and the two AutoResearch rows now
-// share an isolated group realm for the `autoresearchLinear` service.
+// It also pins the 0.2.2 row shape: main-entry control registration (no
+// `./list-agents` subpath), `modelSelection`/`modelDiscovery`, `interrupt:
+// false`, and the isolated group realm for the `autoresearchLinear` service.
 //
 // Policy (AGENTS.md §5): this host has the tested installation, so the test
 // fails loudly when it is absent instead of skipping.
@@ -19,16 +19,17 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
+import { findDshAnchor } from './helpers/dsh-anchor.mjs'
+import { TESTED_DSH_VERSION } from '../scripts/compat-baseline.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const { anchor, version: anchorVersion, modules } = findRc2Anchor()
+const { anchor, version: anchorVersion, modules } = findDshAnchor()
 const appBoot = await import(pathToFileURL(path.join(modules, 'dsh-app-boot', 'lib', 'index.js')).href)
-assert.match(anchorVersion, /^0\.2\.1/, 'the anchor must be the tested 0.2.1 harness, got ' + anchorVersion)
+assert.equal(anchorVersion, TESTED_DSH_VERSION, 'the anchor must be the tested harness, got ' + anchorVersion)
 
 // ── install into a throwaway target and inspect the registration surface ────
-const work = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-rc2-registration-'))
+const work = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-install-admission-'))
 const installTarget = path.join(work, 'preset', 'research')
 const run = (args) => {
   const result = spawnSync(process.execPath, [path.join(root, 'scripts', 'install-preset.mjs'), ...args], { cwd: root, encoding: 'utf8' })
@@ -43,7 +44,7 @@ try {
   // The tested runtime is informational metadata; the hard requirement is the
   // install-time compatibility gate (measured: DSH admission evaluates version
   // ranges with includePrerelease, so no range can certify the tested surface).
-  assert.equal(installed.dsh?.testedDsh, '0.2.1-rc.5', 'the bundle must declare the DSH line its surface was verified against')
+  assert.equal(installed.dsh?.testedDsh, TESTED_DSH_VERSION, 'the bundle must declare the DSH line its surface was verified against')
   assert.equal(installed.peerDependencies?.['@deepseek-ai/dsh'], undefined,
     'the brittle prerelease peer pin must stay out of the bundle; the compat gate is the real requirement')
 
@@ -94,11 +95,12 @@ try {
 
   const resolution = await appBoot.createRuntimeResolution({ installAnchor: anchor, profile })
   const layers = [...profile.layers.flatMap((layer) => layer.patches), ...profile.patches]
-  // The two HOST rows the shipped web profile supplies and this preset consumes:
-  // the preset registry itself, and the delegation model-selection settings row.
+  // The HOST row this preset consumes: the preset registry itself. The
+  // model-selection settings row is deliberately absent: 0.2.2's
+  // `modelSelection` no longer needs it, so admission proves that dependence
+  // is gone (docs/plans.md item 1).
   const hostRows = [
     { id: 'agent-preset-registry', name: '@deepseek-ai/dsh-agent-preset-registry', config: { default: 'standard' } },
-    { id: 'subagent-model-selection-settings', name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings' },
   ]
   const ctx = await appBoot.boot('presetcheck', path.join(profileDir, 'cordis.yml'), [{ insert: hostRows }, ...layers],
     async (hostCtx) => { await hostCtx.plugin(appBoot.PluginPackages, { resolution }) },
@@ -136,6 +138,12 @@ try {
       for (const name of ['autoresearch_dependency_preflight', 'autoresearch_run_role', 'linear_whoami', 'linear_get_node_context']) {
         assert.ok(tools.get(name, scope.key) !== undefined, 'the mounted preset must register ' + name)
       }
+      // The delegation surface 0.2.2's single control row provides, plus the
+      // discovery tool restored by `modelDiscovery: true`.
+      for (const name of ['send_message', 'list_agents', 'wait_agent', 'list_subagent_models']) {
+        assert.ok(tools.get(name, scope.key) !== undefined, 'the mounted preset must expose ' + name)
+      }
+      assert.equal(tools.get('interrupt_agent', scope.key), undefined, 'interrupt:false keeps interrupt_agent off the mounted surface')
     } finally {
       await scope[Symbol.asyncDispose]()
     }
@@ -143,7 +151,7 @@ try {
     await ctx.fiber.dispose()
   }
 
-  console.log('RC2 registration/admission tests passed against ' + anchorVersion + ' at ' + anchor)
+  console.log('registration/admission tests passed against ' + anchorVersion + ' at ' + anchor)
 } finally {
   await fs.rm(work, { recursive: true, force: true })
 }

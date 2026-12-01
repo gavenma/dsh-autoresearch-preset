@@ -29,7 +29,7 @@ Before spawning the planner:
 
 ## Planner task
 
-Run `research_planner` with the full brief, verbatim outline, and traceability checklist. Restate these requirements in the task because a workspace-seeded planner prompt may predate this preset version:
+Call `autoresearch_run_role` for `research_planner` with the full brief, verbatim outline, and traceability checklist. Restate these requirements in the task because a workspace-seeded planner prompt may predate this preset version:
 
 - preserve outline order where it expresses information flow, while introducing only dependencies needed for correctness;
 - create one node per independently reviewable deliverable or section/component, splitting an outline item only when it contains separate outputs or parallel work;
@@ -40,7 +40,7 @@ Run `research_planner` with the full brief, verbatim outline, and traceability c
 - distinguish user-mandated structure from planner recommendations in the rationale;
 - return the canonical plan shape only (kind `autoresearch-plan`, object acceptance criteria with stable IDs, explicit budgets with zero counts for omitted scout/judge roles, per-node `outputContract`), with a complete DAG accepted by `autoresearch_plan_validate`.
 
-The planner must include `## Outline traceability` after `## Plan rationale` and before `## Plan JSON`, listing every outline item and its target node or criterion IDs. The JSON remains the machine-readable source of truth.
+The planner must include `## Outline traceability` after `## Plan rationale` and before `## Plan JSON`, listing every outline item and its target node or criterion IDs. Put the complete plan object in a closed `json` fence under `## Plan JSON`. The JSON remains the machine-readable source of truth.
 
 ## Outline-aware refinement
 
@@ -58,4 +58,12 @@ After every planning pass, extract and run `autoresearch_plan_validate`. Before 
 
 ## Handoff
 
-After approval, write the same approved canonical `plan.json` and empty `state.json`, create or reconcile Linear issues one per node, and continue with the standard `research-project` execution procedure. That procedure includes the read-only `autoresearch_publish_preflight` before `autoresearch_finalize_run` for any exposed TeX/rebuildable deliverable and one `autoresearch_close_node` close-out per finished node, so an outline that prescribes a compiled or rebuildable deliverable inherits the same closure rules (see `research-project` → "Publish preflight and close-out"). Do not create a second executor, alternate issue schema, or outline-specific runtime state.
+After approval, follow project creation in `research-project`. The project
+binds once to Linear by default or to local-only workflow by explicit user
+choice. For TeX exposure, review the materialized preview builds, record
+acceptance, and resolve every `autoresearch_publish_preflight` violation
+before calling `autoresearch_close_node`. A Linear project stays
+`in_progress` and retains holds until read-back confirms the exact completed
+transition. If close is pending, read the latest context and retry the same
+run with its fresh digest. See “Publish preflight and close-out” in
+`research-project`.

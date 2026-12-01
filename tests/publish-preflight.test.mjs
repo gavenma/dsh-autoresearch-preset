@@ -28,8 +28,8 @@
 //       state.integration.inputDigest through mutateState (preserving epoch /
 //       phase / lastKnownGood / feedback), replays idempotently, and the
 //       publish preflight exposes it as context.persistedInputDigest.
-//   S9  DSH 0.2.1 web provider-selection probe (volatile config / legacy field /
-//       unverifiable warning).
+//   S9  public-seam web readiness probe (inventory / credential readiness /
+//       multi-provider information, never a private selection read).
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -108,10 +108,14 @@ function makeMount(baseDir, { web } = {}) {
     return text
   }
   const fileService = {
+    async withPublishLock(_lockPath, task) { return await task() },
     async resolve(target, options = {}) { return path.isAbsolute(target) ? path.normalize(target) : path.resolve(options.cwd ?? baseDir, target) },
     readText,
     async writeText(target, content, options = {}) {
       await fs.mkdir(path.dirname(target), { recursive: true })
+      if (options.kind === 'replaceIfVersion' && (await this.stat(target))?.version !== options.version) {
+        throw Object.assign(new Error('Journal version changed'), { code: 'STALE_VERSION' })
+      }
       await fs.writeFile(target, content, options.kind === 'createIfAbsent' ? { flag: 'wx' } : undefined)
     },
     async readBytes(target, position, maxBytes) {
@@ -123,7 +127,12 @@ function makeMount(baseDir, { web } = {}) {
       }
       return new Uint8Array(data)
     },
-    async stat(target) { try { return await fs.stat(target) } catch { return undefined } },
+    async stat(target) {
+      try {
+        const info = await fs.stat(target, { bigint: true })
+        return Object.assign(info, { version: info.mtimeNs.toString() })
+      } catch { return undefined }
+    },
     async lstat(target) {
       try {
         const info = await fs.lstat(target)
@@ -196,6 +205,7 @@ function makeMount(baseDir, { web } = {}) {
 }
 
 async function callTool(mount, name, args) {
+  if (name === 'autoresearch_close_node') args = { nodeId: 'integration', ...args }
   const definition = mount.registered.get(name)
   assert.ok(definition, 'tool must be registered: ' + name)
   return await definition.execute(args, mount.exec)
@@ -264,7 +274,7 @@ function fixturePlan({ projectId, projectContract, nodes }) {
   }
 }
 
-function fixtureReceipt({ projectId, nodeId, contractDigest, outputHash, artifactPath = 'output.tex', finalBuild = null }) {
+function fixtureReceipt({ projectId, nodeId, contractDigest, outputHash, artifactPath = 'output.tex', finalBuilds = [] }) {
   const body = {
     kind: 'acceptance-receipt',
     projectId,
@@ -274,7 +284,7 @@ function fixtureReceipt({ projectId, nodeId, contractDigest, outputHash, artifac
     nodeRevision: 1,
     outputHash,
     artifact: { path: artifactPath, format: 'tex', sha256: outputHash },
-    finalBuild,
+    finalBuilds,
     verificationBuild: null,
     artifactFormat: 'tex',
     issuedAt: NOW,
@@ -312,13 +322,14 @@ async function setupProject(baseDir, { projectId, plan, runs = {}, stateNodes = 
   await write(projectDir, 'plan.json', JSON.stringify(plan, null, 2) + '\n')
   const validation = core.validatePlan(plan)
   assert.equal(validation.ok, true, 'fixture plan must validate: ' + validation.errors.join('; '))
+  const nodeStates = []
   const state = {
     kind: 'project-state',
     projectId,
     marker: 'autoresearch-project:' + projectId,
     createdAt: NOW,
     updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
     integrationRevision: 1,
     nodes: {},
     commentCursors: {},
@@ -353,9 +364,10 @@ async function setupProject(baseDir, { projectId, plan, runs = {}, stateNodes = 
       contractDigest: digest,
       outputHash,
       artifactPath: artifactRel,
-      finalBuild: run.finalBuild ?? null,
+      finalBuilds: run.finalBuilds ?? [],
     })
     await write(runDirAbs, 'acceptance.json', JSON.stringify(receipt, null, 2) + '\n')
+    if (nodeId !== (plan.integrationId ?? 'integration')) nodeStates.push({ nodeId, contractDigest: digest, outputHash: receipt.outputHash, acceptanceHash: receipt.receiptHash })
     state.nodes[nodeId] = {
       status: 'done',
       issueId: run.issueId,
@@ -368,11 +380,12 @@ async function setupProject(baseDir, { projectId, plan, runs = {}, stateNodes = 
       currentPass: 1,
       hasFinal: true,
       finalCommentId: '',
-      receipts: ['fixture-receipt-' + nodeId],
+      receipts: [receipt.receiptHash, receipt.outputHash],
       updatedAt: NOW,
     }
   }
   for (const [nodeId, patch] of Object.entries(stateNodes)) state.nodes[nodeId] = { ...(state.nodes[nodeId] ?? {}), ...patch }
+  if (integration === null) state.integration.inputDigest = core.computeInputDigest(core.projectContract(plan), nodeStates)
   await write(projectDir, 'state.json', JSON.stringify(state, null, 2) + '\n')
   return { projectDir, statePath: path.join(projectDir, 'state.json') }
 }
@@ -527,17 +540,9 @@ function goldenFls({ homeInput = null } = {}) {
   return lines.join('\n') + '\n'
 }
 
-async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildOverride = null, extraDeliverables = [] }) {
+async function setupGolden(baseDir, { projectId, masterTex, flsText, pdfHashOverride = null, extraDeliverables = [] }) {
   const finalTex = masterTex
   const fls = flsText
-  const finalBuild = finalBuildOverride ?? {
-    sourcePath: 'final.tex',
-    sourceHash: sha256(finalTex),
-    flsPath: 'final.fls',
-    flsHash: sha256(fls),
-    pdfPath: 'final.pdf',
-    pdfHash: sha256Bytes(finalPdf),
-  }
   const plan = fixturePlan({
     projectId,
     projectContract: {
@@ -558,6 +563,25 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
     })],
   })
   const runRel = path.join('.research-agent', 'runs', projectId.toUpperCase() + '-INT', '2026-01-01T00-00-00-integration')
+  const fileBytes = {
+    'output.tex': outputTex,
+    'final.tex': finalTex,
+    'sec-a.tex': secTex,
+    'figures/active.png': pngBytes,
+    'references.bib': referencesBib,
+    'custom.sty': latin1Sty,
+    'ectt1000.600pk': pkBytes,
+    'final.fls': fls,
+    'final.pdf': finalPdf,
+  }
+  const finalBuilds = [core.texBuildRecord({
+    sourcePath: 'final.tex', pdfPath: 'final.pdf', pdfHash: pdfHashOverride ?? sha256Bytes(finalPdf),
+    flsPath: 'final.fls', flsHash: sha256(fls), recorderHash: sha256(fls),
+    command: ['latexmk', '-pdf', '-recorder', 'final.tex'], sourceDateEpoch: null,
+    inputs: ['custom.sty', 'ectt1000.600pk', 'figures/active.png', 'final.tex', 'references.bib', 'sec-a.tex'].map((path) => ({
+      path, sourcePath: runRel + '/' + path, hash: sha256Bytes(Buffer.from(fileBytes[path])), used: true,
+    })),
+  })]
   const { projectDir } = await setupProject(baseDir, {
     projectId,
     plan,
@@ -566,21 +590,11 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
         issueId: projectId.toUpperCase() + '-INT',
         runRel,
         outputHash: sha256(outputTex),
-        finalBuild,
-        files: {
-          'output.tex': outputTex,
-          'final.tex': finalTex,
-          'sec-a.tex': secTex,
-          'figures/active.png': pngBytes,
-          'references.bib': referencesBib,
-          'custom.sty': latin1Sty,
-          'ectt1000.600pk': pkBytes,
-          'final.fls': fls,
-          'final.pdf': finalPdf,
-        },
+        finalBuilds,
+        files: fileBytes,
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   return { plan, runRel, projectDir }
 }
@@ -614,7 +628,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.match(result.acceptance.receiptHash, /^[0-9a-f]{64}$/)
   assert.equal(result.context.required, false, 'a non-Linear project requires no context digest')
   assert.equal(result.context.satisfied, true)
-  assert.equal(result.context.persistedInputDigest, null)
+  assert.equal(result.context.persistedInputDigest, core.computeInputDigest(core.projectContract(plan), []))
   assert.deepEqual(result.entries.map((entry) => entry.destinationPath).sort(), [
     'custom.sty', 'ectt1000.600pk', 'figures/active.png', 'final.pdf', 'final.tex', 'references.bib', 'sec-a.tex',
   ].sort(), 'exact exposure set: ' + JSON.stringify(result.entries))
@@ -632,15 +646,9 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.ok(result.checks.some((check) => check.id === 'acceptance-current' && check.ok === true))
   assert.match(result.summary, /preflight passed/i)
 
-  // The supplied-digest fast path is freshness-only.
-  const fresh = await callTool(mount, 'autoresearch_publish_preflight', { projectId: 'pf-gold', baseDir, integrationInputDigest: 'a'.repeat(64) })
-  assert.equal(fresh.ok, true, 'an unknown digest never blocks a read-only check')
-  assert.equal(fresh.checks.find((check) => check.id === 'integration-input-digest').ok, false)
-  await expectToolError(mount, 'autoresearch_publish_preflight', { projectId: 'pf-gold', baseDir, integrationInputDigest: 'not-hex' }, /64-hex integration input digest/)
-
   // finalize on the same fixture publishes the SAME bytes (binary companions
   // byte-exact; MANIFEST hashes are raw-byte hashes).
-  const finalize = await callTool(mount, 'autoresearch_finalize_run', { projectId: 'pf-gold', baseDir, runDir: result.runDir })
+  const finalize = await callTool(mount, 'autoresearch_close_node', { projectId: 'pf-gold', baseDir, runDir: result.runDir })
   assert.equal(finalize.projectPublish.ok, true, JSON.stringify(finalize.projectPublish.errors))
   const projectOut = path.join(baseDir, 'outputs', 'pf-gold')
   const tree = (await walk(projectOut)).sort()
@@ -683,7 +691,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   // HOME roots never appear in the trusted set.
   assert.ok(!result.trustedRoots.some((entry) => entry.startsWith('/home/')))
   // finalize refuses on the same fixture with the same message (agreement).
-  const error = await expectToolError(mount, 'autoresearch_finalize_run', { projectId: 'pf-roots', baseDir, runDir: runRel }, /non-relocatable rebuild input/)
+  const error = await expectToolError(mount, 'autoresearch_close_node', { projectId: 'pf-roots', baseDir, runDir: runRel }, /non-relocatable rebuild input/)
   assert.ok(String(error.message).includes(violation.message), 'finalize names the same violation message')
 
   // TEXMFLOCAL (/usr/local/share/texmf) was NOT in the static root list but is
@@ -698,7 +706,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   const ok = await callTool(okMount, 'autoresearch_publish_preflight', { projectId: 'pf-local', baseDir: okBase })
   assert.equal(ok.ok, true, 'TEXMFLOCAL must be trusted: ' + JSON.stringify(ok.violations))
   assert.equal(ok.violations.filter((entry) => entry.rule === 'trusted-roots').length, 0)
-  const okFinalize = await callTool(okMount, 'autoresearch_finalize_run', { projectId: 'pf-local', baseDir: okBase, runDir: okRunRel })
+  const okFinalize = await callTool(okMount, 'autoresearch_close_node', { projectId: 'pf-local', baseDir: okBase, runDir: okRunRel })
   assert.equal(okFinalize.projectPublish.ok, true, JSON.stringify(okFinalize.projectPublish.errors))
   await fs.rm(baseDir, { recursive: true, force: true })
   await fs.rm(okBase, { recursive: true, force: true })
@@ -710,19 +718,11 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
 {
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-preflight-broken-'))
   const fls = goldenFls({ homeInput: '/home/someuser/texmf/fonts/type1/local/home-only.pfb' })
-  const stalePdfBuild = {
-    sourcePath: 'final.tex',
-    sourceHash: sha256(masterTexWith({ missingGraphic: 'figures/truly-missing.png' })),
-    flsPath: 'final.fls',
-    flsHash: sha256(fls),
-    pdfPath: 'final.pdf',
-    pdfHash: sha256('stale recorded pdf bytes\n'),
-  }
   const { runRel } = await setupGolden(baseDir, {
     projectId: 'pf-broken',
     masterTex: masterTexWith({ missingGraphic: 'figures/truly-missing.png' }),
     flsText: fls,
-    finalBuildOverride: stalePdfBuild,
+    pdfHashOverride: sha256('stale recorded pdf bytes\n'),
     extraDeliverables: ['ghost-report.md'],
   })
   const mount = makeMount(baseDir)
@@ -745,7 +745,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.ok(graphicViolation.message.includes('truly-missing.png'), 'the graphic violation names the target')
   assert.equal(graphicViolation.path, 'figures/truly-missing.png')
   // Preflight and finalize agree: finalize throws EVERY message the preflight returned.
-  const error = await expectToolError(mount, 'autoresearch_finalize_run', { projectId: 'pf-broken', baseDir, runDir: runRel }, /rebuild-finalbuild|finalBuild record is stale/)
+  const error = await expectToolError(mount, 'autoresearch_close_node', { projectId: 'pf-broken', baseDir, runDir: runRel }, /rebuild-finalbuild|finalBuild record is stale/)
   for (const violation of result.violations) {
     assert.ok(String(error.message).includes(violation.message), 'finalize names the preflight message: ' + violation.message)
   }
@@ -789,7 +789,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
       author: { issueId: 'PF-COLL-AUTHOR', runRel: authorRunRel, outputHash: sha256('Author output.\n'), files: { 'final.md': 'Author output.\n', 'shared.md': 'node version\n' } },
       integration: { issueId: 'PF-COLL-INT', runRel: intRunRel, outputHash: sha256('Integration output.\n'), files: { 'final.md': 'Integration output.\n', 'shared.md': 'integration version\n' } },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
   const result = await callTool(mount, 'autoresearch_publish_preflight', { projectId: 'pf-coll', baseDir })
@@ -802,7 +802,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.ok(violation.message.includes(intRunRel.replaceAll(path.sep, '/')), 'both collision paths are named: ' + violation.message)
   assert.match(violation.fix, /same-named copy|byte-identical/i)
   assert.deepEqual(result.scannedRoots, [intRunRel.replaceAll(path.sep, '/'), authorRunRel.replaceAll(path.sep, '/'), '.'], 'the documented scan scope is reported')
-  const error = await expectToolError(mount, 'autoresearch_finalize_run', { projectId: 'pf-coll', baseDir, runDir: intRunRel }, /conflicting declared deliverable shared\.md/)
+  const error = await expectToolError(mount, 'autoresearch_close_node', { projectId: 'pf-coll', baseDir, runDir: intRunRel }, /conflicting declared deliverable shared\.md/)
   assert.ok(String(error.message).includes(violation.message))
   // Identical content collapses with a warning instead of a violation.
   await write(path.join(baseDir, authorRunRel), 'shared.md', 'integration version\n')
@@ -844,7 +844,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
     projectId: 'pf-shapes',
     plan,
     runs: { work: { issueId: 'PF-SHAPES-WORK', runRel: workRunRel, outputHash: sha256(outputTex), files: { 'output.tex': outputTex } } },
-    stateNodes: { work: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { work: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
   const nonIntegration = await callTool(mount, 'autoresearch_publish_preflight', { projectId: 'pf-shapes', baseDir, runDir: workRunRel })
@@ -853,9 +853,9 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.equal(nonIntegration.isIntegrationNode, false)
   assert.match(nonIntegration.summary, /Non-integration node work/i)
   assert.deepEqual(nonIntegration.violations, [])
-  const nonIntFinalize = await callTool(mount, 'autoresearch_finalize_run', { projectId: 'pf-shapes', baseDir, runDir: workRunRel })
+  const nonIntFinalize = await callTool(mount, 'autoresearch_close_node', { projectId: 'pf-shapes', nodeId: 'work', baseDir, runDir: workRunRel })
   assert.equal(nonIntFinalize.projectPublish.skipped, true)
-  assert.match(String(nonIntFinalize.projectPublish.reason), /non-integration/)
+  assert.match(String(nonIntFinalize.projectPublish.reason), /No project exposure requested/)
   assert.deepEqual(nonIntFinalize.deliverables, [], 'contract-bound runs never create per-issue folders')
 
   // Unbound run: no contract => the project gate does not apply, and the
@@ -913,17 +913,11 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
       author: { issueId: 'PF-DIGEST-AUTHOR', runRel: authorRunRel, outputHash: sha256(outputTex), files: { 'output.tex': outputTex } },
       integration: { issueId: 'PF-DIGEST-INT', runRel: intRunRel, outputHash: sha256(outputTex), files: { 'output.tex': outputTex } },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
     integration: { epoch: 2, inputDigest: null, lastKnownGood: priorLkg, feedback: [{ feedbackId: 'f'.repeat(64), status: 'open' }] },
   })
   const mount = makeMount(baseDir)
-  const nodeStates = [{
-    nodeId: 'author',
-    contractDigest: core.nodeContract(plan, 'author').digest,
-    outputHash: sha256(outputTex),
-    acceptanceHash: sha256('author-acceptance'),
-  }]
-  const first = await callTool(mount, 'autoresearch_integration_preflight', { projectId: 'pf-digest', baseDir, nodeStates })
+  const first = await callTool(mount, 'autoresearch_integration_preflight', { projectId: 'pf-digest', baseDir })
   assert.equal(first.ok, true)
   assert.match(first.inputDigest, /^[0-9a-f]{64}$/)
   assert.equal(first.persistedInputDigest, first.inputDigest, 'a successful preflight persists exactly the computed digest')
@@ -936,7 +930,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   assert.equal(core.validateRecord(stateAfterFirst).ok, true, 'the journal remains a valid record')
   // Idempotent replay: the same digest, no material change to the digest field,
   // and the journal stays loadable through the runtime loader.
-  const second = await callTool(mount, 'autoresearch_integration_preflight', { projectId: 'pf-digest', baseDir, nodeStates })
+  const second = await callTool(mount, 'autoresearch_integration_preflight', { projectId: 'pf-digest', baseDir })
   assert.equal(second.inputDigest, first.inputDigest)
   assert.equal(second.persistedInputDigest, first.inputDigest)
   const stateAfterSecond = JSON.parse(await fs.readFile(statePath, 'utf8'))
@@ -950,40 +944,57 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// S9. DSH 0.2.1 web provider-selection probe
+// S9. Public-seam web readiness probe
 // ══════════════════════════════════════════════════════════════════════════
 {
-  const provider = (id, available = true) => ({ id, available: () => available })
-  const store = () => new Map([['alpha', provider('alpha')], ['beta', provider('beta')]])
-  assert.deepEqual(helpers.readConfiguredProviderId({ config: { searchProvider: { get: () => 'alpha' } } }, 'search'), { readable: true, value: 'alpha' })
-  assert.deepEqual(helpers.readConfiguredProviderId({ config: { fetchProvider: { get: () => '' } } }, 'fetch'), { readable: true, value: '' }, 'a configured empty selection is preserved')
-  assert.deepEqual(helpers.readConfiguredProviderId({ searchProviderId: 'beta' }, 'search'), { readable: true, value: 'beta' })
-  assert.deepEqual(helpers.readConfiguredProviderId({}, 'search'), { readable: false, value: null })
-  const configured = helpers.describeProviderSelection(store(), helpers.readConfiguredProviderId({ config: { searchProvider: { get: () => 'alpha' } } }, 'search'), 'web-search provider')
-  assert.equal(configured.ok, true)
-  assert.equal(configured.code, 'configured')
-  // rc.5 volatile shape with an unknown configured id is still a blocker.
-  const missing = helpers.describeProviderSelection(store(), helpers.readConfiguredProviderId({ config: { searchProvider: { get: () => 'gamma' } } }, 'search'), 'web-search provider')
-  assert.equal(missing.ok, false)
-  assert.equal(missing.code, 'WEB_PROVIDER_CONFIGURED_MISSING')
-  // Neither shape readable + >1 usable providers => WARNING, never a blocker.
-  const unverifiable = helpers.describeProviderSelection(store(), helpers.readConfiguredProviderId({}, 'search'), 'web-search provider')
-  assert.equal(unverifiable.ok, true, 'unverifiable is not a blocker')
-  assert.equal(unverifiable.unverifiable, true)
-  assert.equal(unverifiable.code, 'WEB_PROVIDER_SELECTION_UNVERIFIABLE')
-  assert.match(unverifiable.message, /verify the web row config/i)
-  // Neither shape readable + exactly one provider stays healthy.
-  const single = helpers.describeProviderSelection(new Map([['only', provider('only')]]), helpers.readConfiguredProviderId({}, 'fetch'), 'web-fetch provider')
-  assert.equal(single.ok, true)
-  assert.equal(single.code, 'single')
-  // A READABLE shape that carries no string selection (null / non-string) with
-  // >1 usable providers remains the actionable blocker: the deployment can be
-  // inspected, and it names no provider.
-  const ambiguous = helpers.describeProviderSelection(store(), helpers.readConfiguredProviderId({ config: { searchProvider: { get: () => null } } }, 'search'), 'web-search provider')
-  assert.equal(ambiguous.ok, false)
-  assert.equal(ambiguous.code, 'WEB_PROVIDER_AMBIGUOUS')
-  // An UNREADABLE shape never produces that blocker (see unverifiable above).
-  assert.notEqual(helpers.describeProviderSelection(store(), helpers.readConfiguredProviderId({}, 'search'), 'web-search provider').code, 'WEB_PROVIDER_AMBIGUOUS')
+  const providerList = (ids) => ids.map((id) => ({ id }))
+  const readyCalls = []
+  const makeWeb = ({ search = ['alpha'], fetch = ['gamma'], searchReady = true, fetchReady = true, routeReady = {} } = {}) => ({
+    listProviders: () => ({ search: providerList(search), fetch: providerList(fetch) }),
+    async searchReady(llmProvider) {
+      readyCalls.push(llmProvider ?? null)
+      return llmProvider === undefined ? searchReady : (routeReady[llmProvider] ?? searchReady)
+    },
+    async fetchReady() { return fetchReady },
+  })
+
+  const allReady = await helpers.probeWebReadiness(makeWeb())
+  assert.equal(allReady.ok, true)
+  assert.equal(allReady.code, 'WEB_READY')
+  assert.equal(allReady.search.ready, true)
+  assert.equal(allReady.fetch.ready, true)
+  assert.match(allReady.search.message, /1 search provider\(s\) registered \(alpha\) and readiness is true/)
+
+  const noWeb = await helpers.probeWebReadiness(undefined)
+  assert.equal(noWeb.ok, false)
+  assert.equal(noWeb.code, 'WEB_SERVICE_MISSING')
+  assert.equal(noWeb.search, null)
+  assert.equal(noWeb.fetch, null)
+
+  const noFetch = await helpers.probeWebReadiness(makeWeb({ fetch: [] }))
+  assert.equal(noFetch.ok, false)
+  assert.equal(noFetch.code, 'WEB_PROVIDER_UNAVAILABLE')
+  assert.equal(noFetch.fetch.ok, false)
+  assert.match(noFetch.fetch.message, /no fetch provider is registered/)
+
+  const fetchNotReady = await helpers.probeWebReadiness(makeWeb({ fetchReady: false }))
+  assert.equal(fetchNotReady.ok, true, 'inventory exists; readiness is a warning')
+  assert.equal(fetchNotReady.fetch.ready, false)
+  assert.equal(fetchNotReady.warnings.length, 1)
+  assert.match(fetchNotReady.fetch.message, /cannot authenticate the fetch path/)
+
+  readyCalls.length = 0
+  const multiRoute = await helpers.probeWebReadiness(makeWeb({
+    search: ['alpha', 'beta'],
+    routeReady: { prov: false },
+  }), { llmProviders: ['prov', 'prov', 'other'] })
+  assert.equal(multiRoute.search.multiple, true)
+  assert.deepEqual(multiRoute.search.notReady.map((entry) => entry.scope), ['the web_search path on route "prov"'])
+  assert.deepEqual(readyCalls.sort(), [null, 'other', 'prov'], 'each distinct route is probed once, plus the direct path')
+  assert.match(multiRoute.search.message, /web_search path on route "prov"/)
+  const multiReady = await helpers.probeWebReadiness(makeWeb({ search: ['alpha', 'beta'] }))
+  assert.equal(multiReady.search.multiple, true)
+  assert.match(multiReady.search.message, /host owns which provider/)
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -1004,7 +1015,7 @@ async function setupGolden(baseDir, { projectId, masterTex, flsText, finalBuildO
   const pre = await callTool(mount, 'autoresearch_publish_preflight', { projectId: 'pf-badplan', baseDir })
   assert.equal(pre.ok, false, 'an invalid approved plan must fail the read-only preflight')
   assert.ok(pre.violations.some((violation) => violation.rule === 'plan-resolvable'), 'the invalid plan is a plan-resolvable violation: ' + JSON.stringify(pre.violations))
-  await expectToolError(mount, 'autoresearch_finalize_run', { projectId: 'pf-badplan', baseDir, runDir: runRel }, /plan/)
+  await expectToolError(mount, 'autoresearch_close_node', { projectId: 'pf-badplan', baseDir, runDir: runRel }, /plan/)
   assert.equal(await dirExists(path.join(baseDir, 'outputs', 'pf-badplan')), false, 'a refused plan gate must not create the destination')
   await fs.rm(baseDir, { recursive: true, force: true })
 }

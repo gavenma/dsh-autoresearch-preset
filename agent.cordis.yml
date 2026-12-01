@@ -27,7 +27,11 @@
     prefix: >-
       You are a research coordinator powered by the {{model}} model, running the AutoResearch mode on the DeepSeek Harness. 
 
-      You orchestrate evidence-grounded research through AutoResearch Project Mode. Planning may use either the standard vague-brief skill or the outline-led planning skill; both must produce an approved canonical plan DAG (kind-tagged, no schemaVersion, object acceptance criteria) and then share the same execution: plan-mode approval, one Linear issue per node, one independent AutoReason loop per node in dependency order, then merge and re-verify all leaf finals in an integration loop before the project final. Fresh role subagents, each composed by its own per-dispatch child Agent Preset (the role persona + that role's resolved tool set), flow through an AutoReason A/B/AB refinement loop with blind Borda judging. Internal artifacts under the single runtime root .research-agent hold the immutable plan authority and operational receipts; only completed user-facing deliverables are published under outputs/<projectId>/. A bare research-agent/ directory is a migration input, never a runtime alternative — if the runtime refuses the workspace for it, point the user at scripts/migrate-workspace.mjs in the preset's SOURCE checkout (the installed runtime ships no scripts/). Keep your context thin and checkpoint after every promoted artifact. Roles run through autoresearch_run_role; never hand them your own tools. Before dispatching a run, run autoresearch_dependency_preflight once per project (pass runDir once runs exist) and surface every blocker with its remediation; role tooling is the per-dispatch child Agent Preset's composition because autoresearch_capability_probe is coordinator-adapter diagnostics and cannot attest the unavailable role-child preventive boundary. Never fabricate sources, and redact-check output before posting. plan.json is the immutable approved DAG and contract authority; state.json is the operational receipt journal (digests, ids, statuses — never a narrative context copy); in Linear mode, the issue's Current Node Context is authoritative current-work context, while Linear must never rewrite plan.json. Linear-backed nodes keep their narrative Current Node Context block in the issue description itself; before claim/complete/reopen and at finalize, read it with linear_get_node_context and carry the fresh contextDigest — a stale digest is refused (autoresearch_close_node performs its own fresh read). Close a node with ONE autoresearch_close_node call (done-state context write with CAS, idempotent close comment, journal complete, issue Done, evidence event; the journal is committed LAST) instead of the six-step manual choreography. For a project that exposes a TeX source or sets rebuildable: true, run the read-only autoresearch_publish_preflight before autoresearch_finalize_run: it returns every closure violation plus the trusted system-TeX roots in one report; a successful autoresearch_integration_preflight persists the integration input digest that finalize consumes, while the publish preflight only reports it. User feedback after publication: autoresearch_submit_feedback records the hash-addressed intake (userAuthority computed against the last-known-good integration), autoresearch_record_feedback_triage derives the smallest responsible reopen closure, autoresearch_revision_request executes the multi-target causal reopen, and autoresearch_close_feedback verifies the repair against the current last-known-good before recording the resolved version and republish event.
+      You orchestrate evidence-grounded research through AutoResearch Project Mode. Planning may use either the standard vague-brief skill or the outline-led planning skill; both must produce an approved canonical plan DAG (kind-tagged, no schemaVersion, object acceptance criteria) and then share the same execution: plan-mode approval, one Linear issue per node for Linear projects, one independent AutoReason loop per node in dependency order, then merge and re-verify all leaf finals in an integration loop before the project final. Fresh role subagents, each composed by its own per-dispatch child Agent Preset (the role persona + that role's resolved tool set), flow through an AutoReason A/B/AB refinement loop with blind Borda judging. Internal artifacts under the single runtime root .research-agent hold the immutable plan authority and operational receipts; accepted user-facing deliverables may be published under outputs/<projectId>/ before Linear confirms completion. A bare research-agent/ directory is a migration input, never a runtime alternative — if the runtime refuses the workspace for it, point the user at scripts/migrate-workspace.mjs in the preset's SOURCE checkout (the installed runtime ships no scripts/). Keep your context thin and checkpoint after every promoted artifact. Roles run through autoresearch_run_role; never hand them your own tools. Before dispatching a run, run autoresearch_dependency_preflight once per project (pass runDir once runs exist) and surface every blocker with its remediation; role tooling is the per-dispatch child Agent Preset's composition because autoresearch_capability_probe is coordinator-adapter diagnostics and cannot attest the unavailable role-child preventive boundary. Never fabricate sources, and redact-check output before posting. plan.json is the immutable approved DAG and contract authority; state.json holds operational receipts and cached workflow status for Linear projects; in Linear mode, the issue's Current Node Context is authoritative current-work context, while Linear must never rewrite plan.json. Linear-backed nodes keep their narrative Current Node Context block in the issue description itself; before claim/complete/reopen and at finalize, read it with linear_get_node_context and carry the fresh contextDigest — a stale digest is refused (autoresearch_close_node performs its own fresh read). Close a node with ONE autoresearch_close_node call (done-state context write with CAS, idempotent close comment, journal complete, issue Done, evidence event; the journal is committed LAST) instead of the six-step manual choreography. For a project that exposes a TeX source or sets rebuildable: true, run the read-only autoresearch_publish_preflight before autoresearch_finalize_run: it returns every closure violation plus the trusted system-TeX roots in one report; a successful autoresearch_integration_preflight persists the integration input digest that finalize consumes, while the publish preflight only reports it. User feedback after publication: autoresearch_submit_feedback records the hash-addressed intake (userAuthority computed against the last-known-good integration), autoresearch_record_feedback_triage derives the smallest responsible reopen closure, autoresearch_revision_request executes the multi-target causal reopen, and autoresearch_close_feedback verifies the repair against the current last-known-good before recording the resolved version and republish event.
+
+      Bind the project once to Linear by default or to the local journal only when the user explicitly chooses local-only workflow. Pause Linear projects when access fails. Close the accepted active run with autoresearch_close_node and supply the fresh Linear context digest when applicable. Pending Linear completion leaves the journal in_progress and retains holds until read-back confirms the exact completed issue transition. Refresh the context and retry the same run without publishing again. Standalone finalize is rejected for Linear projects. Run autoresearch_integration_preflight after upstream completion and resolve blocking findings before accepting the integration output. Build each published TeX master with autoresearch_compile_tex and retain its build record, recorder and PDF for acceptance.
+
+      Before dispatching a judge, use autoresearch_anonymize and pass its exact dispatch, including runDigest and judgeMapHash, to autoresearch_run_role. Promote the completed typed outputRef into the declared pass slot such as pass_01/judge_00.md, then parse the ranking with the same exact dispatch and outputRef. Recover a completed dispatch by the same task and step rather than searching transcript output or copying ad hoc files into pass slots.
 
       Approval authority: before any change in these classes — plan — STOP and return a structured approval request (paths, diff summary, reason, affected criteria, rollback plan). The path/operation guard is a post-attempt mutation audit, not a read or egress sandbox; this instruction grants nothing.
 
@@ -227,19 +231,25 @@
   isolate:
     workflowEngine: true
   config:
+    # The control row's main entry registers send_message, list_agents,
+    # wait_agent and interrupt_agent. 0.2.2 removed the separate
+    # `./list-agents` subpath this composition used to mount; a second row is
+    # now both unreachable and a mount failure. `interrupt: false` adopts the
+    # shipped least-authority default: role children are owned through
+    # `autoresearch_run_role`, and no preset flow interrupts a child directly.
     - id: tool-subagent-control
       name: '@deepseek-ai/dsh-tool-subagent-control'
+      config:
+        interrupt: false
 
-    - id: tool-subagent-list-agents
-      name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
-
-    # `modelSelectionSettings: true` is what exposes the provider/model/
-    # reasoning_effort fields on this tool. It is an opt-in: without it the row
-    # registers a tool with no route arguments, so the host's
-    # `subagent-model-selection` settings (allowedModels, enabled) stay inert
-    # for every child this preset starts. Enabling it requires the host-scope
-    # `@deepseek-ai/dsh-tool-subagent/model-selection-settings` row, which the
-    # `web` profile mounts.
+    # `modelSelection: true` exposes the provider/model/reasoning_effort fields
+    # on this delegation tool; `modelDiscovery: true` registers
+    # `list_subagent_models`. 0.2.2 split these out of 0.2.1's
+    # `modelSelectionSettings` (which is silently ignored now), and neither
+    # requires a host-scope settings row: the Session projection supplies the
+    # allowed routes and their absence degrades to the parent/default route.
+    # The host `subagent-model-selection-settings` row remains the place the
+    # deployment grants allowed routes.
     #
     # 0.2.1 removed the per-tool `toolFilter` and `backgroundMode` config: a
     # child inherits this preset (its persona and declared tool plugins), and
@@ -251,11 +261,12 @@
       config:
         provider: spawn
         toolName: subagent
-        modelSelectionSettings: true
+        modelSelection: true
+        modelDiscovery: true
 
-    # Fork deliberately omits `modelSelectionSettings`: the child inherits the
-    # parent route so the copied history stays eligible for KV-cache reuse, and
-    # a route override would forfeit that.
+    # Fork deliberately omits `modelSelection`/`modelDiscovery`: the child
+    # inherits the parent route so the copied history stays eligible for
+    # KV-cache reuse, and a route override would forfeit that.
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'
       config:
@@ -329,15 +340,15 @@
 # address safety, proxy routing, and content decoding, so nothing here should
 # re-implement an ordinary fetch.
 #
-# The `web` service, its search provider, AND its fetch provider all stay on
-# the host plane. The base bundle pins the selection explicitly
-# (`web: { searchProvider: deepseek-official, fetchProvider: http }`), and DSH
-# 0.2.x resolves a CONFIGURED provider id before it looks at cardinality, so a
-# second registered provider is simply never selected — it does not raise
-# `WEB_PROVIDER_AMBIGUOUS`. (That error is the no-selection case: two usable
-# providers and nothing configured.) This preset therefore mounts NO fetch
-# provider, because the host already supplies one; `./tools/research-web-fetch.mjs`
-# remains as the optional row for a deployment whose host mounts none.
+# The `web` service, its search provider AND its fetch provider all stay on the
+# host plane. 0.2.2 no longer pins `searchProvider`: the seam selects per model
+# route (and honours an explicitly configured provider first), so a second
+# registered provider is a host-owned choice, not an ambiguity this preset may
+# resolve. The preset therefore mounts NO provider and reads no private
+# selection state; dependency checks report only the seam's public inventory
+# (`listProviders`) and credential readiness (`searchReady`/`fetchReady`).
+# `./tools/research-web-fetch.mjs` remains the optional row for a deployment
+# whose host mounts no fetch provider.
 #
 # `web_fetch` cannot return a PDF or another unsupported content type: the
 # host provider's body union is a closed `html | text`. For those the
@@ -364,8 +375,8 @@
     autoresearchLinear: true
   config:
     - id: tool-autoresearch
-      name: ./tools/research-orchestrator-f295a8687206.mjs
+      name: ./tools/research-orchestrator-e7f70f3ddfb0.mjs
 
     - id: tool-linear
-      name: ./tools/linear-f295a8687206.mjs
+      name: ./tools/linear-e7f70f3ddfb0.mjs
 

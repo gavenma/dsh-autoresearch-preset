@@ -93,9 +93,8 @@ const baseAttempt = {
   const ok = scoring.parseRanking('RANKING: 1. B 2. A', ['A', 'B'], null)
   assert.equal(ok.valid, true)
   assert.deepEqual(ok.ranking, ['B', 'A'])
-  // And the generated transport schema now DECLARES it required, so the
-  // requirement reaches the caller rather than only the parser.
-  assert.deepEqual(core.generateToolSchemas().autoresearch_parse_ranking.required, ['allowedLabels'])
+  const required = core.generateToolSchemas().autoresearch_parse_ranking.required
+  assert.deepEqual(required, ['runDir', 'outputRef', 'judgePacketPath', 'judgePacketHash', 'judgeMapHash', 'pass', 'judge', 'judgeCount', 'runDigest', 'contextDigest'])
 }
 
 // ── T4: D4 (+ the misattributed #26) — the checkbox token survives Linear ───
@@ -177,7 +176,7 @@ const baseAttempt = {
   const corrupt = {
     kind: 'project-state', projectId, marker: 'autoresearch-project:' + projectId,
     createdAt: '2026-09-13T11:56:31.174Z', updatedAt: '2026-09-13T11:56:31.174Z',
-    project: { linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
     nodes: { a: { status: 'done', receipts: [], receipt: { acceptanceHash: 'abc' } }, b: { status: 'todo' } },
     commentCursors: {}, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError: '',
   }
@@ -218,7 +217,7 @@ const baseAttempt = {
 }
 
 // ── T11: D11 — concurrent writers cannot erase each other
-// Pre-fix: two `node_transition complete` calls read the same base and each wrote
+// Pre-fix: two journal writers read the same base and each wrote
 // the whole file from its own snapshot, so the last writer won and the sibling's
 // fresh `done` entry (with its runDir and receipt) vanished.
 {
@@ -250,9 +249,12 @@ const baseAttempt = {
   }
   // Seed a canonical journal.
   await projectstate.mutateState(fops, baseDir, projectId, plan, (state) => { state.nodes.left.status = 'todo' }, '.research-agent')
-  // Two sibling completions in the same wave.
-  await projectstate.transitionNode(fops, baseDir, projectId, 'left', 'complete', { receipts: ['left-receipt'] })
-  await projectstate.transitionNode(fops, baseDir, projectId, 'right', 'complete', { receipts: ['right-receipt'] })
+  for (const id of ['left', 'right']) {
+    await projectstate.mutateState(fops, baseDir, projectId, plan, (state) => {
+      state.nodes[id].status = 'done'
+      state.nodes[id].receipts = [id + '-receipt']
+    })
+  }
   const settled = JSON.parse(await fs.readFile(pathmod.join(projectDir, 'state.json'), 'utf8'))
   assert.equal(settled.nodes.left.status, 'done', 'the first writer\'s entry survives the second')
   assert.deepEqual(settled.nodes.left.receipts, ['left-receipt'], 'and keeps its receipt')

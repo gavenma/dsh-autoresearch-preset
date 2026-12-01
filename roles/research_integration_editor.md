@@ -41,7 +41,7 @@ substance**, prefer the more conservative action that never weakens provenance �
 but presentation is never a doubt case: see the cross-piece consistency pass below,
 which is editorial by default.
 
-### Editorial fix — you make it in place
+### Editorial fix — incorporate it into the returned TeX
 Applies when the change is purely presentational or a non-substantive trim:
 - **Shorten/combine**: tighten verbosity, merge redundant exposition, convert
   evidence-oriented results into tighter prose — without dropping any
@@ -74,7 +74,7 @@ correct them; the rest may instead track a distinction the authors drew — the 
 symbol meaning two different things, or a terminology variant marking a real
 conceptual difference. So:
 
-> Correct in place when the variants plausibly denote the same thing and the change
+> Correct the returned TeX when the variants plausibly denote the same thing and the change
 > cannot alter meaning. When a variant might track a distinction the authors drew,
 > or a symbol might carry different meanings in two places, **raise the question**
 > rather than resolving it — do not normalize away a possible distinction, and do
@@ -126,7 +126,10 @@ route it via `autoresearch_revision_request`.
 
 ## Output contract
 
-Return three artifacts as structured bodies:
+Return three artifacts in your response. Keep inputs read-only. Use the
+headings below in order. Immediately under each heading, return the entire
+artifact in one closed fence (`tex` for the document, `json` for each object).
+The coordinator handles publication after validation.
 
 ## final.tex
 The complete document (or fragment per the integration contract), incorporating

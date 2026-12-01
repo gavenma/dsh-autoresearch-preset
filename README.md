@@ -4,8 +4,9 @@ A preset for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/DeepSeek-Ha
 that turns DSH into a research project team. You write a brief; the agent
 plans the project with you, executes it step by step with specialized AI
 roles, verifies every piece before accepting it, traces failures to their
-cause, and publishes a finished deliverable — mirrored into Linear if you
-connect it.
+cause, and publishes a finished deliverable. Linear is the default authority
+for project workflow. You can explicitly choose local-only workflow when you
+start a project.
 
 ## What it can do
 
@@ -43,11 +44,12 @@ connect it.
   word counts cover the resolved input closure, compiler failures keep
   first-error/line/tail evidence, and a missing toolchain blocks with a
   clear remediation diagnostic — never a bare error, never a silent pass.
-- **Linear as the live operational surface.** Each plan step is an issue
-  with dependency arrows, and every issue carries a short, human-readable
-  `Current Node Context` block — what is done, what failed, why it was
-  reopened, what is next — readable on the issue itself, digest-bound so
-  every lifecycle action re-reads it first.
+- **One workflow authority per project.** The project records
+  `project.completionAuthority` in its journal at creation. It binds to Linear
+  by default or to the local journal by explicit choice. In Linear projects,
+  each plan step is an issue with dependency arrows and a digest-bound
+  `Current Node Context` block that every lifecycle action re-reads first.
+  Linear outages pause the workflow with no local fallback.
 - **Reopen finished work from feedback.** `autoresearch_submit_feedback`
   stores verbatim user feedback; triage reopens only the smallest
   responsible closure (cycle-checked, receipt-`supersedes`-linked,
@@ -75,32 +77,44 @@ connect it.
    environment instead of starting the project. Each node: evidence preparation →
    author loop (A/B/AB) → critique → blind judging → promotion, bounded by
    the node's budget.
-3. **Accept mechanically.** Every criterion is accounted for
-   (PASS/FAIL/WAIVED/NOT_APPLICABLE); content TeX nodes are validated
-   structurally against the project's real file tree (no per-node compile),
-   while the assembled master compiles once at the end. Acceptance receipts are
-   hash-bound to the node contract and its journal revision, with `finalBuild`
-   binding to the accepted run artifact and the tool's own scratch check build
-   recorded separately as `verificationBuild`. A project exposes as many
-   assembled master `.tex` deliverables as it needs (each path exactly once;
-   duplicates are refused), references resolve
-   from the integration run dir → node run dirs → workspace root, and
-   `autoresearch_project_status().sources` is the single tracked file
-   inventory.
-4. **Integrate and publish.** The editor merges accepted contributions, the
-   verifier checks coverage, a read-only `autoresearch_publish_preflight`
-   reports every closure violation before publishing, and the publish
-   transaction lands the deliverable. Each finished node closes out with one
-   `autoresearch_close_node` call.
+3. **Accept mechanically.** Record a result for every criterion
+   (PASS/FAIL/WAIVED/NOT_APPLICABLE). Structural checks validate TeX fragments
+   against the project tree. Build each published master with
+   `autoresearch_render_preview`. The `finalBuilds` array in the acceptance receipt
+   binds each master to its inputs, recorder, build settings and PDF. Scratch
+   verification is recorded separately as `verificationBuild`. Acceptance also
+   binds the node contract and journal revision.
+4. **Integrate and publish.** Run `autoresearch_integration_preflight` after
+   completing the upstream nodes. The editor merges accepted contributions and
+   the verifier checks coverage. `autoresearch_publish_preflight` reports local
+   publication violations without writing files. Close the accepted run with
+   `autoresearch_close_node`. In a Linear project, pass a fresh context digest.
+   Close publishes any integration deliverables and records durable completion
+   intent. The journal stays `in_progress` and keeps downstream holds until
+   read-back confirms the exact completed transition in Linear. If close is
+   pending, refresh the context and retry the same run. Linear projects must
+   use close-out because `autoresearch_finalize_run` rejects them.
 5. **Iterate from feedback.** Completed projects reopen minimally from
    user feedback and republish a verified replacement.
+
+Migrate existing workspaces offline before resuming. Preview the cutover with
+`node scripts/migrate-workspace.mjs --workspace <workspace> --project <id>`,
+then review the report before using `--apply`. If the legacy journal has no
+Linear project ID or recorded authority, pass `--completion-authority linear`,
+or `--completion-authority local` if the user explicitly chose local-only.
+Migration preserves outputs and archives the original journal. A current
+pending completion can retry `autoresearch_close_node` for the same run with
+its fresh Linear context digest. A legacy Done without a current completion
+receipt stays unconfirmed and blocks downstream work. Reopen it through triage
+and run the acceptance and close-out gates again. For an already canonical
+plan, also review any pre-lineage receipt archival in the migration report.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/gavenma/dsh-autoresearch-preset.git
 cd dsh-autoresearch-preset
-npm run init            # guided setup: role models + optional Linear key
+npm run init            # guided setup for role models and the Linear key
 npm run verify:snapshot # offline integrity check
 npm run install:preset -- "$HOME/.dsh/.agent-presets/research"
 ```
@@ -111,7 +125,7 @@ npm run install:preset -- "$HOME/.dsh/.agent-presets/research"
   `config.example.json` on first `npm run init` (or copy the template by
   hand). No `config.local.json` overlay exists.
 - The Linear key is stored in the DSH credentials store, never in this repo.
-- **Register the preset with your profile, then restart DSH.** On DSH 0.2.1 a
+- **Register the preset with your profile, then restart DSH.** On DSH 0.2.2 a
   preset is mounted only from a profile *bundle* layer, so installing files is
   not enough: `node scripts/install-preset.mjs <target> --register web` copies
   the runtime and registers it with the `web` profile through the supported
@@ -131,7 +145,7 @@ npm run install:preset -- "$HOME/.dsh/.agent-presets/research"
 
 ## Requirements
 
-- A DSH installation of the tested line (`@deepseek-ai/dsh` `0.2.1-rc.5`).
+- A DSH installation of the tested line (`@deepseek-ai/dsh` `0.2.2-rc.5`).
   The preset is mounted as a profile bundle whose patch inserts a declarative
   `@deepseek-ai/dsh-agent-preset` row; the composition uses the split
   `prefix`+`suffix` persona shape and the shipped `@deepseek-ai/dsh-workflow-ptc`
@@ -148,12 +162,16 @@ npm run install:preset -- "$HOME/.dsh/.agent-presets/research"
   `ctx.get('<service>')` is declared by an installed package's Context
   augmentation, and every host-service method the preset reaches (for example
   `subagents.startActivation`) exists in those declarations, with reviewed
-  property reads checked separately. A DSH upgrade that breaks any of that
-  fails at install time with a row/key/expected/actual diagnostic instead of
-  silently disabling the preset.
-- Node.js 20 or later for build/verify/install scripts.
-- Optional: `LINEAR_API_KEY` in the DSH credentials store for Linear
-  workflows; local-only projects never call Linear.
+  property reads checked separately. It also verifies reviewed `.d.ts`
+  interface contracts (so a renamed member or a flattened request shape fails)
+  and refuses a runtime or generated bundle that does not match the one tested
+  baseline. Each check is contained: one thrown check is reported and the rest
+  still run. A DSH upgrade that breaks any of that fails at install time with a
+  row/key/expected/actual diagnostic instead of silently disabling the preset.
+- Node.js 24.9 or later (the installed DSH line's floor) for build, verify and
+  install scripts.
+- `LINEAR_API_KEY` in the DSH credentials store is required for the default
+  Linear workflow. Projects explicitly started as local-only never call Linear.
 - A model provider reachable from your deployment; role assignment lives in
   `roleProfiles` in `config.default.json` (local-only; seeded from
   `config.example.json`). A per-workspace `.research-agent/config.json` can
@@ -191,6 +209,25 @@ never changes — role models outside the recognized list. Run
 `tests/installed-build-probes.mjs <target>` after installing to confirm the
 installed runtime.
 
+## Upgrading to a new DSH release
+
+The verified line lives in one place, `scripts/compat-baseline.mjs`. Upgrade in
+this order:
+
+1. Install the new DSH line and run
+   `node scripts/verify-dsh-compat.mjs --dsh <installed-package.json> --json` to
+   collect drift (an expected baseline mismatch is reported alongside it).
+2. Read the new line's `docs/upgrade-guide/` entries from the old baseline and
+   classify each against the preset surface.
+3. Port the runtime in one canonical shape (no version branches, no dual
+   readers); add a contract row only for a depended-on shape the existing checks
+   do not cover.
+4. Bump `TESTED_DSH_VERSION`, rebuild, and run `npm test` and
+   `npm run verify:snapshot` against the selected tree; then scratch-install and
+   run `probe:installed`.
+5. **After any DSH line change, reinstall the preset before restarting DSH.**
+   The gate protects installs, not an already-installed generation.
+
 ## Verify the build
 
 - `npm run check` — offline snapshot verification (hashes every runtime
@@ -198,11 +235,12 @@ installed runtime.
 - `npm test` — the full suite (build, snapshot, schema, migration,
   capabilities, preflight, transport, blinding, promotion, Linear core/
   reducer/reconcile/lifecycle, feedback, causal routing, TeX acceptance,
-  output policy, hardening, and the DSH 0.2.1 integration targets: real
-  harness registration/admission with the exact mounted tool surface, the
-  compatibility gate, session-policy/confinement adapters, and the renderer
-  spawn contract; publish-preflight, close-node, acceptance-scratch,
-  re-acceptance-rule, role-dispatch-rc5 and tex-project-context targets cover the newest lifecycle,
+  output policy, hardening, and the DSH 0.2.2 integration targets: real
+  harness registration/admission with the complete generated tool surface, the
+  compatibility gate and its contract checker, session-policy/confinement
+  adapters, and the renderer spawn contract; publish-preflight, close-node,
+  acceptance-scratch, re-acceptance-rule, role-dispatch and
+  tex-project-context targets cover the newest lifecycle,
   closure and role-child-composition work).
   **There is no CI**: the repository ships no workflow, and a push runs
   nothing. The suite is run locally on this host, which HAS the

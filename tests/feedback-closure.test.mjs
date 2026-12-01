@@ -585,7 +585,15 @@ function acceptanceFile(receiptHash, criteria) {
     assert.equal(st.nodes.mid.status, 'done', 'the repaired mid node is untouched by this closure')
     assert.equal(st.integration.epoch, 5)
 
-    await writeState((s) => { s.nodes.side = doneEntry('side', { receipt: F_SIDE }) })
+    const pending = await invoke('autoresearch_close_feedback', {
+      projectId, feedbackId: tri2.feedback.digest, integrationInputDigest: J, publishManifestDigest: N,
+    })
+    assert.equal(pending.ok, false, 'the existing publication cannot close feedback while repair is pending')
+    await writeState((s) => {
+      s.nodes.side = doneEntry('side', { receipt: F_SIDE })
+      s.nodes.integration = doneEntry('integration', { receipt: F_INTEGRATION })
+      s.integration.inputDigest = J
+    })
     await fs.writeFile(path.join(baseDir, 'runs', 'side', 'acceptance.json'), acceptanceFile(F_SIDE, [{ id: 'SIDE-01', result: 'PASS' }]))
     const close2 = await invoke('autoresearch_close_feedback', {
       projectId, feedbackId: tri2.feedback.digest, integrationInputDigest: J, publishManifestDigest: N,
@@ -630,7 +638,7 @@ function acceptanceFile(receiptHash, criteria) {
   })
   const stateDoc = projectState({
     projectId,
-    project: { linearProjectId: 'LP-1', url: 'https://linear.invalid/LP-1', createdAt: NOW },
+    project: { completionAuthority: 'linear', linearProjectId: 'LP-1', url: 'https://linear.invalid/LP-1', createdAt: NOW },
     nodes: {
       alpha: doneEntry('alpha', { receipt: R_UPSTREAM }),
       integration: { ...doneEntry('integration', { receipt: R_INTEGRATION }), issueId: 'ISS-INT' },

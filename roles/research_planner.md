@@ -64,8 +64,8 @@ first. I will give you some examples below.
 
 ## What AutoResearch Project Mode needs
 
-The project runs as an approved plan DAG: each node becomes one Linear issue,
-each node runs its own AutoReason refinement loop (scouts → verifier → author →
+The project runs as an approved plan DAG. In Linear projects, every node has one Linear issue.
+Each content node runs its own AutoReason refinement loop (scouts → verifier → author →
 critic/B/AB → blind Borda judges → reporter), and a mandatory `integration`
 node merges and re-verifies every leaf deliverable. Node roles must be drawn
 from the pipeline roles in the ~/.dsh/.agent-presets/research/roles folder —

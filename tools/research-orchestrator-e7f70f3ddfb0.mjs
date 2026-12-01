@@ -1,5 +1,5 @@
-// AUTO-GENERATED orchestrator entry, generation f295a8687206. Source: src/research-orchestrator.mjs.
-import * as core from "./autoresearch-core-f295a8687206.mjs"
+// AUTO-GENERATED orchestrator entry, generation e7f70f3ddfb0. Source: src/research-orchestrator.mjs.
+import * as core from "./autoresearch-core-e7f70f3ddfb0.mjs"
 import * as harness from './harness-adapters.mjs'
 // ── lib/pathutil.js ──
 'use strict'
@@ -748,8 +748,9 @@ function makeResume(pathutil, util, config) {
     if (!await exists('evidence/evidence_brief.md')) {
       return { step: 'verification', action: 'Read autoreason_loop_checklist.md, finish evidence scouting, then write evidence/evidence_brief.md.' }
     }
-    if (!await exists('pass_00/A.md')) {
-      return { step: 'initial_report', action: 'Read autoreason_loop_checklist.md, spawn research_author, then write pass_00/A.md.' }
+    const ext = run.config?.artifactFormat === 'tex' ? 'tex' : 'md'
+    if (!await exists(`pass_00/A.${ext}`)) {
+      return { step: 'initial_report', action: `Run the initial author and promote its outputRef to pass_00/A.${ext}.` }
     }
 
     const historyPasses = history
@@ -760,10 +761,10 @@ function makeResume(pathutil, util, config) {
     const pass = Math.max(configuredPass > 0 ? configuredPass : 1, newestHistoryPass > 0 ? newestHistoryPass : 1)
     const passDirName = util.passName(pass)
     const requiredArtifacts = [
-      { path: `${passDirName}/A.md`, step: `${passDirName}_critic`, action: `Read autoreason_loop_checklist.md, copy incumbent into ${passDirName}/A.md, then spawn critic.` },
+      { path: `${passDirName}/A.${ext}`, step: `${passDirName}_critic`, action: `Read autoreason_loop_checklist.md, copy incumbent into ${passDirName}/A.${ext}, then spawn critic.` },
       { path: `${passDirName}/critic.md`, step: `${passDirName}_critic`, action: 'Read autoreason_loop_checklist.md, spawn research_critic, then save critic.md.' },
-      { path: `${passDirName}/B.md`, step: `${passDirName}_author_b`, action: 'Read autoreason_loop_checklist.md, spawn research_author for B, then save B.md.' },
-      { path: `${passDirName}/AB.md`, step: `${passDirName}_synthesis`, action: 'Read autoreason_loop_checklist.md, spawn research_synthesizer, then save AB.md.' },
+      { path: `${passDirName}/B.${ext}`, step: `${passDirName}_author_b`, action: 'Read autoreason_loop_checklist.md, spawn research_author for B, then save B.md.' },
+      { path: `${passDirName}/AB.${ext}`, step: `${passDirName}_synthesis`, action: 'Read autoreason_loop_checklist.md, spawn research_synthesizer, then save AB.md.' },
     ]
     for (const artifact of requiredArtifacts) {
       if (!await exists(artifact.path)) return { step: artifact.step, action: artifact.action }
@@ -775,7 +776,7 @@ function makeResume(pathutil, util, config) {
     for (let judge = 0; judge < judgeCount; judge += 1) {
       const judgeName = 'judge_' + String(judge).padStart(2, '0')
       if (!await exists(`${passDirName}/${judgeName}.md`)) {
-        return { step: `${passDirName}_judging`, action: `Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates if judge packets/maps are missing, save judge prompts, spawn or rerun judge ${judge}, then save ${passDirName}/${judgeName}.md.` }
+        return { step: `${passDirName}_judging`, action: `Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates if judge packets/maps are missing, save judge prompts, spawn or rerun judge ${judge}, then promote its outputRef to ${passDirName}/${judgeName}.md.` }
       }
     }
     // MANDATED FIX (plan §3.7): judge packets/maps are required before scoring,
@@ -783,7 +784,7 @@ function makeResume(pathutil, util, config) {
     for (let judge = 0; judge < judgeCount; judge += 1) {
       const judgeName = 'judge_' + String(judge).padStart(2, '0')
       if (!await exists(`${passDirName}/${judgeName}_candidates.md`) || !await exists(`${passDirName}/${judgeName}_map.json`)) {
-        return { step: `${passDirName}_judging`, action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates to regenerate missing judge packets/maps, then rerun the affected judge(s) and save judge_NN.md.' }
+        return { step: `${passDirName}_judging`, action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates to regenerate missing judge packets/maps, then replay the affected blind judge tasks and promote their outputRefs to judge_NN.md.' }
       }
     }
     if (!await exists(`${passDirName}/result.json`)) {
@@ -914,12 +915,29 @@ function makeScoring(pathutil, util, config) {
       return { valid: false, ranking: [], originalRanking: null, errors: ['Missing RANKING: line.'] }
     }
 
-    const positions = labels
-      .map((label) => ({ label, index: findLabelIndex(rankingLine, label) }))
-      .filter((item) => item.index >= 0)
-      .sort((a, b) => a.index - b.index)
-
-    const ranking = positions.map((item) => item.label)
+    // Consume the entire verdict line using known labels and ranking separators.
+    const lookup = new Map(labels.map((label) => [label.toLowerCase(), label]))
+    const alternatives = [...labels].sort((a, b) => b.length - a.length).map(util.escapeRegExp).join('|')
+    const token = new RegExp(`(?:[0-9]+[.)] +)?(?:\\[(${alternatives})\\]|(${alternatives}))(?![A-Za-z0-9_])`, 'iy')
+    const ranking = []
+    let remaining = rankingLine
+    while (remaining) {
+      token.lastIndex = 0
+      const match = token.exec(remaining)
+      if (!match) {
+        errors.push('Unexpected content in RANKING: ' + remaining)
+        break
+      }
+      ranking.push(lookup.get((match[1] ?? match[2]).toLowerCase()))
+      remaining = remaining.slice(token.lastIndex)
+      if (!remaining) break
+      const separator = /^(?:[ \t]*[,>][ \t]*|[ \t]+(?=[0-9]+[.)] +))/.exec(remaining)
+      if (!separator || separator[0].length === remaining.length) {
+        errors.push('Expected a separator and another label in RANKING: ' + remaining)
+        break
+      }
+      remaining = remaining.slice(separator[0].length)
+    }
     const missing = labels.filter((label) => !ranking.includes(label))
     const duplicateLabels = util.findDuplicates(ranking)
     if (missing.length > 0) errors.push(`Missing labels: ${missing.join(', ')}`)
@@ -1030,13 +1048,6 @@ function makeScoring(pathutil, util, config) {
     const matches = [...String(text ?? '').matchAll(/^\s*RANKING\s*:\s*(.+)$/gim)]
     const match = matches[matches.length - 1]
     return match && match[1] ? match[1].trim() : ''
-  }
-
-  function findLabelIndex(text, label) {
-    const pattern = new RegExp(`(^|[^A-Za-z0-9_])${util.escapeRegExp(label)}($|[^A-Za-z0-9_])`, 'i')
-    const match = pattern.exec(text)
-    if (!match) return -1
-    return match.index + (match[1] ? match[1].length : 0)
   }
 
   function validateCandidateRanking(ranking, candidateIds) {
@@ -1587,7 +1598,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = makeProfil
 // The planner never spawns — it composes the plan/audit; the plugin glue's
 // autoresearch_run_role executes via the subagents service. pi's companion
 // path resolution (pi-web-access / collaborating-agents / pi-mono-linear) is
-// gone entirely: on DSH 0.2.1 a child's composition is an Agent Preset, so the
+// gone entirely: on DSH 0.2.2 a child's composition is an Agent Preset, so the
 // runner registers a role-specific child preset at dispatch (see
 // lib/role-child-presets.js) instead of the removed per-request persona and
 // toolFilter fields.
@@ -1627,7 +1638,7 @@ function makeSpawn(pathutil, util, profiles) {
     }
     const modelFallbacks = Array.isArray(profile.modelFallbacks) ? [...profile.modelFallbacks] : []
 
-    // The DSH 0.2.1 delegation contract has no per-request `persona` or
+    // The DSH 0.2.2 delegation contract has no per-request `persona` or
     // `toolFilter`: a child's whole composition is an Agent Preset nominated by
     // id in the activation request. `autoresearch_run_role` derives that preset
     // at dispatch from the resolved role prompt and this exact tool set,
@@ -1743,7 +1754,7 @@ function makeModelParse() {
 if (typeof module !== 'undefined' && module.exports) module.exports = makeModelParse
 
 // ── lib/role-child-presets.js ───────────────────────────────────────────────
-// DSH 0.2.1 removed `persona` and `toolFilter` from SubagentStartRequest: the
+// DSH 0.2.2 carries no `persona` or `toolFilter` on SubagentStartRequest: the
 // only way to give a child its own system prompt and its own tool catalogue is
 // to select an Agent Preset by id. The role persona is dynamic (a project
 // prompt override, or the role markdown, plus the per-output-mode response
@@ -1885,7 +1896,7 @@ function makeRoleRunner(deps = {}) {
   const util = deps.util
   const core = deps.core
 
-  // The DSH 0.2.1 activation contract returns no `localAgent`, so the same-child
+  // The DSH 0.2.2 activation contract returns no `localAgent`, so the same-child
   // followup continuation rc.2 used for a truncated response cannot exist. A
   // max-tokens finish is therefore retried as a FRESH child with this guidance
   // appended to the next attempt's task: honest about the fresh start (nothing
@@ -2360,7 +2371,7 @@ function makeRoleRunner(deps = {}) {
     return { signal: controller.signal, state }
   }
 
-  function classify({ result, resultError, startError, timeoutState, outputMode, expectedPayload = null }) {
+  function classify({ result, resultError, startError, timeoutState, outputMode, expectedPayload = null, role, validateJudgeOutput }) {
     if (timeoutState.timedOut) return { outcomeClass: 'timeout', retryable: false, stopReason: 'timeout', diagnostic: 'role timeout elapsed' }
     if (timeoutState.aborted) return { outcomeClass: 'aborted', retryable: false, stopReason: 'aborted', diagnostic: 'caller cancellation requested' }
     if (startError) {
@@ -2377,8 +2388,12 @@ function makeRoleRunner(deps = {}) {
     const diagnostic = typeof result?.diagnostic === 'string' && result.diagnostic ? bounded(result.diagnostic) : null
     if (stopReason === 'completed') {
       if (outputMode === 'schema' && result?.structured === undefined) return { outcomeClass: 'schema-miss', retryable: false, stopReason, diagnostic: diagnostic ?? 'structured result was not captured' }
-      if (outputMode !== 'schema' && output.length === 0) return { outcomeClass: 'empty-output', retryable: false, stopReason, diagnostic: diagnostic ?? 'completed child returned no assistant output' }
+      if (outputMode !== 'schema' && !output.trim()) return { outcomeClass: 'empty-output', retryable: false, stopReason, diagnostic: diagnostic ?? 'completed child returned no assistant output' }
       if (!core.payloadIsComplete(output, expectedPayload)) return { outcomeClass: 'output-contract-miss', retryable: true, stopReason, diagnostic: 'the attempt stopped before its declared payload (' + expectedPayload + ') was complete' }
+      const contractError = outputMode === 'text' ? core.rolePayloadError(role, output) : null
+      if (contractError) return { outcomeClass: 'output-contract-miss', retryable: true, stopReason, diagnostic: contractError }
+      const ranking = validateJudgeOutput?.(output)
+      if (ranking && !ranking.valid) return { outcomeClass: 'output-contract-miss', retryable: true, stopReason, diagnostic: ranking.errors.join(' ') }
       return { outcomeClass: 'success', retryable: false, stopReason, diagnostic }
     }
     if (stopReason === 'error') {
@@ -2415,7 +2430,7 @@ function makeRoleRunner(deps = {}) {
       return timeoutStateHolder.disposePromise
     }
     const combined = await makeCombinedSignal(params, () => { void disposeActive() })
-    // DSH 0.2.1's SubagentStartRequest carries only label/prompt/parent/
+    // DSH 0.2.2's SubagentStartRequest carries only label/prompt/parent/
     // agentOptions/outputSchema: the removed `persona` and `toolFilter` fields
     // are replaced by the caller's startChild seam (a dynamically registered
     // role Agent Preset selected by id), and cancellation travels in the
@@ -2438,9 +2453,10 @@ function makeRoleRunner(deps = {}) {
     let firstOutputLength = 0
     try {
       // The seam owns composition and activation: it registers/uses the role
-      // child Agent Preset, calls `startActivation`, and returns the activation
-      // contract (`childId`, `result`, `dispose`). The request no longer carries
-      // a persona, a toolFilter, or the cancellation signal.
+      // child Agent Preset, calls `startActivation` with the FLAT spec (the
+      // request fields become top-level spec fields in 0.2.2), and returns the
+      // activation contract (`childId`, `result`, `dispose`). The request
+      // carries no persona, toolFilter, or cancellation signal.
       run = await params.startChild(request, { signal: combined.signal })
       timeoutStateHolder.activeRun = run
       try {
@@ -2470,9 +2486,9 @@ function makeRoleRunner(deps = {}) {
     // declares nothing keeps exactly today's behaviour.
     const classified = classify({
       result, resultError, startError, timeoutState: combined.state, outputMode,
-      expectedPayload: util.isPlainObject(params.roleTask) && typeof params.roleTask.expectedPayload === 'string' && params.roleTask.expectedPayload
-        ? params.roleTask.expectedPayload
-        : null,
+      expectedPayload: params.expectedPayload ?? params.roleTask?.expectedPayload ?? null,
+      role: params.taskDigest ? params.role : null,
+      validateJudgeOutput: params.validateJudgeOutput,
     })
     const rawOutput = outputText(result?.output)
     const structured = result?.structured
@@ -2577,7 +2593,7 @@ function makeRoleRunner(deps = {}) {
     // zone error. The fallback of 0 matches today's behaviour for a call that
     // supplies no role task.
     const unboundPass = Number.isInteger(params.roleTask?.pass) ? params.roleTask.pass : 0
-    const groupId = logicalGroupKey ? logicalId(logicalGroupKey) : 'lg-' + core.sha256Text(JSON.stringify({ role: params.role, task: params.task ?? '', pass: unboundPass, route: routeIdentity })).slice(0, 24)
+    const groupId = logicalGroupKey ? logicalId(logicalGroupKey) : 'lg-' + core.sha256Text(core.stableStringify({ role: params.role, taskDigest: params.taskDigest ?? core.digestOf(params.task ?? ''), pass: unboundPass, route: routeIdentity })).slice(0, 24)
     if (contractBound && !params.logicalGroupKey) throw new Error('logicalGroupKey is required for contract-bound role calls.')
     // Typed handoff (plan §6.1): contract-bound calls carry the full run
     // identity, and the coordinator may supply the canonical role-task record
@@ -2591,15 +2607,16 @@ function makeRoleRunner(deps = {}) {
       // one gate later. The declared scope - the run's own `planning` flag, carried
       // in the handoff - decides which identity is required.
       const planning = key.scope === 'planning'
+      const local = key.scope === 'local'
       identity = {
-        scope: planning ? 'planning' : 'execution',
-        runDigest: typeof key.runDigest === 'string' ? key.runDigest : '',
-        projectId: typeof key.projectId === 'string' ? key.projectId : '',
-        nodeId: typeof key.nodeId === 'string' ? key.nodeId : '',
-        contractDigest: typeof key.contractDigest === 'string' ? key.contractDigest : '',
+        scope: planning ? 'planning' : local ? 'local' : 'execution',
+        runDigest: key.runDigest ?? null,
+        projectId: key.projectId ?? null,
+        nodeId: key.nodeId ?? null,
+        contractDigest: key.contractDigest ?? null,
         pass: Number.isInteger(key.pass) ? key.pass : 0,
       }
-      const requiredIdentity = planning ? ['projectId'] : ['runDigest', 'projectId', 'nodeId', 'contractDigest']
+      const requiredIdentity = planning ? ['runDigest', 'projectId'] : local ? ['runDigest'] : ['runDigest', 'projectId', 'nodeId', 'contractDigest']
       for (const field of requiredIdentity) {
         if (!identity[field]) throw new Error('logicalGroupKey.' + field + ' is required for ' + (planning ? 'planning' : 'contract-bound execution') + ' role calls (typed handoff).')
       }
@@ -2619,7 +2636,7 @@ function makeRoleRunner(deps = {}) {
         // Only the fields this kind of run actually has: a planning role-task
         // declares no node identity, so comparing them would compare '' to '' and
         // assert nothing while implying it had.
-        const boundFields = identity.scope === 'planning' ? ['projectId'] : ['runDigest', 'projectId', 'nodeId', 'contractDigest']
+        const boundFields = ['runDigest', 'projectId', 'nodeId', 'contractDigest', 'pass']
         for (const field of boundFields) {
           if (roleTask[field] !== identity[field]) throw new Error('roleTask.' + field + ' does not match the bound run identity.')
         }
@@ -3487,7 +3504,7 @@ function makeProjectState(pathutil, util, planvalidate) {
 
   // Empty journal template for a validated plan (created lazily by the
   // coordinator on first use; never written here).
-  projectstate.emptyState = function (plan) {
+  projectstate.emptyState = function (plan, completionAuthority = 'linear') {
     const now = new Date().toISOString()
     const nodes = {}
     for (const node of plan.nodes ?? []) {
@@ -3521,7 +3538,7 @@ function makeProjectState(pathutil, util, planvalidate) {
       marker: planvalidate.projectMarker(plan.projectId),
       createdAt: now,
       updatedAt: now,
-      project: { linearProjectId: '', url: '', createdAt: '' },
+      project: { completionAuthority, linearProjectId: '', url: '', createdAt: '' },
       integrationRevision: 1,
       nodes,
       commentCursors: {},
@@ -3576,7 +3593,8 @@ function makeProjectState(pathutil, util, planvalidate) {
     // read-only validation: malformed persisted state is replayed from the
     // plan-derived empty template and is never migrated in place.
     const canonical = core.validateRecord(state)
-    if (!canonical.ok) {
+    if (state.project?.completionAuthority === 'local' && state.project.linearProjectId) canonical.errors.push('Local projects cannot carry a Linear project binding.')
+    if (canonical.errors.length) {
       return { state: null, path, missing: false, invalid: true, health: 'invalid', errors: canonical.errors, error: canonical.errors.join(' ') }
     }
     return { state, path, missing: false, invalid: false, health: 'valid', errors: [] }
@@ -3588,7 +3606,7 @@ function makeProjectState(pathutil, util, planvalidate) {
   // transform of the freshly-read state plus its own arguments - it must not
   // close over a pre-read snapshot or perform side effects, so a CAS retry can
   // re-apply it safely.
-  projectstate.mutateState = async function (fops, baseDir, projectId, plan, mutation, artifactRoot = '.research-agent') {
+  projectstate.mutateState = async function (fops, baseDir, projectId, plan, mutation, artifactRoot = '.research-agent', { requireVersion = false } = {}) {
     if (typeof mutation !== 'function') throw new Error('mutateState requires a mutation function (state, context) => void.')
     const statePath = projectstate.statePath(baseDir, projectId, artifactRoot)
     const conflict = (detail) => Object.assign(new Error('PROJECT_STATE_CONFLICT: ' + detail + ' Nothing was written; re-read the journal and re-apply.'), { code: 'PROJECT_STATE_CONFLICT', path: statePath })
@@ -3610,8 +3628,17 @@ function makeProjectState(pathutil, util, planvalidate) {
       const versionAfter = (await fops.statInfo(statePath))?.version
       if (versionAfter !== undefined && versionAfter !== versionBefore) throw conflict('the journal at ' + statePath + ' changed while it was being read.')
     }
+    if (requireVersion && (loaded.health !== 'valid' || versionBefore == null)) {
+      throw conflict('completion requires an existing versioned journal and compare-and-swap support.')
+    }
     const state = loaded.state
+    const beforeProject = { ...state.project }
     mutation(state, { plan, projectId, artifactRoot })
+    if (state.project?.completionAuthority !== beforeProject.completionAuthority
+      || (beforeProject.linearProjectId && state.project.linearProjectId !== beforeProject.linearProjectId)
+      || (state.project?.completionAuthority === 'local' && state.project.linearProjectId)) {
+      throw new Error('The project completion authority and its established Linear binding cannot change.')
+    }
     state.updatedAt = new Date().toISOString()
     const check = core.validateRecord(state)
     if (!check.ok) {
@@ -3669,10 +3696,10 @@ function makeProjectState(pathutil, util, planvalidate) {
     return state
   }
 
-  projectstate.transitionNode = async function (fops, baseDir, projectId, nodeId, transition, patch = {}) {
-    const allowed = { claim: 'in_progress', complete: 'done', hold: 'todo', retry: 'todo', fail: 'todo' }
+  projectstate.transitionNode = async function (fops, baseDir, projectId, nodeId, transition, patch = {}, fence = null) {
+    const allowed = { claim: 'in_progress', hold: 'todo', retry: 'todo', fail: 'todo' }
     if (!allowed[transition]) throw new Error('unknown node transition: ' + transition)
-    const plan = await projectstate.loadPlan(fops, baseDir, projectId)
+    const plan = await projectstate.loadPlan(fops, baseDir, projectId, fence?.artifactRoot)
     if (!plan.ok) throw new Error(plan.error)
     // No pre-read here: mutateState reads the journal and refuses an invalid one,
     // so a read taken first would (a) duplicate that work and (b) consume the
@@ -3682,14 +3709,21 @@ function makeProjectState(pathutil, util, planvalidate) {
     const next = { ...patch, status: allowed[transition], updatedAt: new Date().toISOString() }
     if (transition === 'hold' && !Array.isArray(patch.causalHolds)) throw new Error('hold transition requires causalHolds')
     if (transition === 'fail' && typeof patch.failureReason !== 'string' || transition === 'fail' && !patch.failureReason.trim()) throw new Error('fail transition requires failureReason')
-    if (transition === 'complete') next.causalHolds = []
     let latest = null
     await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (state) => {
       const entry = state.nodes?.[nodeId]
       if (!entry) throw new Error('Unknown node id: ' + nodeId)
+      if (fence && (fence.planDigest !== core.validatePlan(plan.plan).digest || fence.projectDigest !== core.digestOf(state.project)
+        || fence.nodeDigests.some(([id, digest]) => digest !== core.digestOf(state.nodes[id])))) {
+        throw new Error('Claim preflight became stale. Re-read current project and Linear state.')
+      }
+      if (patch.issueId && entry.issueId && patch.issueId !== entry.issueId) throw new Error('The existing Linear issue binding cannot be changed.')
+      if (transition === 'claim' && projectstate.hasCausalHold(entry)) throw new Error('Cannot claim a node on causal hold.')
+      if (entry.completionId && ['claim', 'retry'].includes(transition)) throw new Error('Retry autoresearch_close_node for the existing completion or reopen through triage.')
       if (entry.status === 'blocked' && transition !== 'hold') throw new Error('user-decision blocked node cannot be transitioned automatically: ' + nodeId)
       const linearProjectId = state.project?.linearProjectId
-      const linearBound = typeof linearProjectId === 'string' && linearProjectId.trim() !== ''
+      const linearBound = state.project?.completionAuthority === 'linear'
+      if (linearBound && !linearProjectId?.trim()) throw new Error('The Linear project binding is incomplete.')
       if (linearBound) {
         // Plan §7.4: claim/resume(retry)/complete on a Linear-backed project
         // require the digest of the freshly queried Linear Current Node Context
@@ -3698,7 +3732,7 @@ function makeProjectState(pathutil, util, planvalidate) {
         if (typeof patch.contextDigest === 'string' && !core.isContextDigest(patch.contextDigest)) {
           throw new Error('contextDigest must be a 64-hex SHA-256 digest of the Linear Current Node Context block (plan §7.4)')
         }
-        if (['claim', 'complete', 'retry'].includes(transition) && !core.isContextDigest(patch.contextDigest)) {
+        if (['claim', 'retry'].includes(transition) && !core.isContextDigest(patch.contextDigest)) {
           throw new Error('linear-bound ' + transition + ' requires contextDigest: read the Linear issue with linear_get_node_context and pass the current Current Node Context block digest (plan §7.4).')
         }
         if (core.isContextDigest(patch.contextDigest)) {
@@ -3716,21 +3750,8 @@ function makeProjectState(pathutil, util, planvalidate) {
         }
       }
       Object.assign(entry, next)
-      if (transition === 'complete') {
-        for (const [otherId, other] of Object.entries(state.nodes ?? {})) {
-          if (otherId === nodeId || !Array.isArray(other?.causalHolds)) continue
-          const before = core.stableStringify(other.causalHolds)
-          other.causalHolds = other.causalHolds.map((hold) => ({ ...hold, blockedBy: (hold.blockedBy ?? []).filter((id) => id !== nodeId) })).filter((hold) => hold.blockedBy.length > 0)
-          if (core.stableStringify(other.causalHolds) === before) continue
-          other.updatedAt = next.updatedAt
-          if (typeof linearProjectId === 'string' && linearProjectId.trim()) {
-            other.projectionStatus = 'pending'
-            other.linearProjection = { projectId: linearProjectId, nodeId: otherId, status: other.status, blockedBy: other.causalHolds.flatMap((hold) => hold.blockedBy ?? []), reason: other.causalHolds.map((hold) => hold.reason).filter(Boolean).join('; '), updatedAt: next.updatedAt }
-          }
-        }
-      }
       latest = state
-    }, plan.artifactRoot)
+    }, plan.artifactRoot, { requireVersion: fence?.authority === 'linear' })
     return { nodeId, transition, state: latest }
   }
 
@@ -3774,7 +3795,8 @@ function makeProjectState(pathutil, util, planvalidate) {
   // Deterministic ready set (plan §4.2.2): nodes whose dependsOn are all
   // Done per DERIVED state, computed identically on every replay. Never
   // consults Linear.
-  projectstate.readySet = function (plan, state) {
+  projectstate.readySet = function (plan, state, completed = new Set()) {
+    if (state.project?.completionAuthority === 'linear' && !state.project.linearProjectId) return []
     const nodes = util.isPlainObject(state.nodes) ? state.nodes : {}
     const order = (plan.nodes ?? []).map((node) => node.id)
     const byId = {}
@@ -3785,7 +3807,7 @@ function makeProjectState(pathutil, util, planvalidate) {
       const entry = nodes[id]
       if (!entry || entry.status !== 'todo' || projectstate.hasCausalHold(entry)) continue
       const deps = (byId[id]?.dependsOn ?? []).filter((dep) => dep !== id)
-      const allDone = deps.every((dep) => nodes[dep]?.status === 'done')
+      const allDone = deps.every((dep) => isCompleted(state, dep, completed))
       if (allDone) ready.push(id)
     }
     return ready
@@ -3794,7 +3816,7 @@ function makeProjectState(pathutil, util, planvalidate) {
   // Integration gating (plan §4.4 + §10.5): ready when every non-integration
   // node is Done under the CURRENT plan revision; prior integration work is
   // invalidated when the plan revision advanced past state.integrationRevision.
-  projectstate.integrationStatus = function (plan, state) {
+  projectstate.integrationStatus = function (plan, state, completed = new Set()) {
     const integrationId = plan.integrationId ?? 'integration'
     const nodes = util.isPlainObject(state.nodes) ? state.nodes : {}
     const entry = nodes[integrationId]
@@ -3802,13 +3824,14 @@ function makeProjectState(pathutil, util, planvalidate) {
     const stateRevision = Number(state.integrationRevision ?? 1)
     const allLeavesDone = (plan.nodes ?? [])
       .filter((node) => node.id !== integrationId)
-      .every((node) => nodes[node.id]?.status === 'done')
+      .every((node) => isCompleted(state, node.id, completed))
     const invalidated = entry?.status === 'done' && stateRevision < planRevision
-    const completedCurrent = entry?.status === 'done' && !invalidated
-    const ready = allLeavesDone && !invalidated && !completedCurrent
+    const completedCurrent = isCompleted(state, integrationId, completed) && !invalidated && allLeavesDone
+    const ready = allLeavesDone && !invalidated && ['todo', 'in_progress'].includes(entry?.status)
+      && (state.project?.completionAuthority === 'local' || Boolean(state.project?.linearProjectId))
     return {
       id: integrationId,
-      status: entry?.status ?? 'todo',
+      status: entry?.status === 'done' && !completedCurrent ? 'unconfirmed' : entry?.status ?? 'todo',
       allLeavesDone,
       planRevision,
       stateRevision,
@@ -3904,12 +3927,12 @@ function makeProjectState(pathutil, util, planvalidate) {
   // desired/observed/drift/errors and the next safe action. Never mutates
   // plan.json; state.json is only touched through the explicit cursor
   // advance. Drift is surfaced, never auto-rewritten (plan §10.4).
-  projectstate.reconcile = async function (fops, baseDir, plan, state, linearIssues) {
+  projectstate.reconcile = async function (fops, baseDir, plan, state, linearIssues, completion = { ids: new Set(), errors: {} }) {
     const integrationId = plan.integrationId ?? 'integration'
     const nodes = util.isPlainObject(state.nodes) ? state.nodes : {}
     const matched = projectstate.matchIssuesByMarker(plan.projectId, linearIssues, state.project?.linearProjectId)
-    const integration = projectstate.integrationStatus(plan, state)
-    const readySet = projectstate.readySet(plan, state)
+    const integration = projectstate.integrationStatus(plan, state, completion.ids)
+    const readySet = projectstate.readySet(plan, state, completion.ids)
     const rows = []
 
     for (const node of plan.nodes ?? []) {
@@ -3918,7 +3941,7 @@ function makeProjectState(pathutil, util, planvalidate) {
       const issue = matched.byNode[id]
       const summary = await runSummary(fops, baseDir, entry)
       const drift = []
-      const errors = []
+      const errors = completion.errors[id] ? [completion.errors[id]] : []
 
       // State vs Linear (derived view never rewrites state or plan).
       if (entry && entry.issueId && !issue) {
@@ -3937,14 +3960,14 @@ function makeProjectState(pathutil, util, planvalidate) {
         drift.push(issue.trashed === true ? 'linear-issue-trashed' : 'linear-issue-archived')
         errors.push('Linear issue is archived or trashed; do not recreate or unarchive it automatically.')
       }
-      const linearDone = issue?.state?.type === 'completed' || issue?.state?.name === 'Done' || issue?.state?.name === 'Completed'
-      const expectedLinearState = entry?.linearState?.trim() || (entry?.status === 'done' ? 'Done' : 'Todo')
-      if (entry && issue && entry.status === 'done' && issue?.state?.name !== expectedLinearState) drift.push('linear-behind')
+      const linearDone = issue?.state?.type === 'completed'
+      if (entry?.status === 'done' && state.project?.completionAuthority === 'linear' && !completion.ids.has(id)) drift.push('linear-completion-unconfirmed')
       if (entry && issue && linearDone && entry.status !== 'done') drift.push('linear-ahead')
       if (entry && entry.status === 'done' && entry.runDir && summary.missing) drift.push('run-dir-missing')
       if (entry && entry.status !== 'done' && summary.runStatus === 'complete') drift.push('run-ahead')
 
-      const desiredStatus = entry?.status ?? 'todo'
+      const completed = isCompleted(state, id, completion.ids)
+      const desiredStatus = entry?.status === 'done' && !completed ? 'unconfirmed' : entry?.status ?? 'todo'
       let nextAction
       if (issue && (issue.archivedAt || issue.trashed === true)) {
         nextAction = 'stop: resolve the archived or trashed Linear issue manually; do not recreate or unarchive it.'
@@ -3954,10 +3977,12 @@ function makeProjectState(pathutil, util, planvalidate) {
         nextAction = 'node is blocked on a user decision; surface the decision via ask_user_question.'
       } else if (projectstate.hasCausalHold(entry)) {
         nextAction = 'wait on causal holds for upstream nodes: ' + entry.causalHolds.flatMap((hold) => hold.blockedBy ?? []).join(', ') + '; do not reopen or mutate the approved DAG.'
+      } else if (entry.completionId && entry.projectionStatus === 'pending') {
+        nextAction = 'Retry autoresearch_close_node for the same run using the current Linear context digest.'
       } else if (entry.status === 'done') {
-        nextAction = 'await integration (and goal completion).'
+        nextAction = completed ? 'await integration (and goal completion).' : 'Resolve the unconfirmed Linear completion or reopen through triage.'
       } else if (summary.runStatus === 'complete') {
-        nextAction = 'mark the node done in state.json (receipt: run complete + final posted).'
+        nextAction = 'reconcile the accepted active run with autoresearch_close_node.'
       } else if (summary.runDir) {
         nextAction = `resume the AutoReason loop at ${summary.runDir} (autoresearch_validate_resume).`
       } else if (id !== integrationId && readySet.includes(id)) {
@@ -3980,13 +4005,12 @@ function makeProjectState(pathutil, util, planvalidate) {
         budget: node.budget ?? {},
         desired: {
           status: desiredStatus,
-          linearState: expectedLinearState,
         },
         observed: {
           stateStatus: entry?.status ?? null,
           linearIssueId: issue?.id ?? null,
           identifier: issue?.identifier ?? entry?.identifier ?? null,
-          linearState: issue?.state?.name ?? entry?.linearState ?? '',
+          linearState: issue?.state?.name ?? null,
           linearStateType: issue?.state?.type ?? null,
           runDir: summary.runDir,
           runStatus: summary.runStatus,
@@ -4057,8 +4081,8 @@ const roleChildPresets = makeRoleChildPresets({ core, util })
 // Runtime build identity: patched by build/deploy.mjs. The aggregate ID is
 // defined over the imported runtime graph (core + helpers); changing any
 // transitive module changes it and both probes report a mismatch.
-export const EMBEDDED_GENERATION = 'f295a8687206'
-export const EMBEDDED_BUILD_ID = '0e4b5b5e6460378bcfbdf799641982ea91a9e9995e2c32bf5547ce67877a1646'
+export const EMBEDDED_GENERATION = 'e7f70f3ddfb0'
+export const EMBEDDED_BUILD_ID = 'ce3ad017f399198cd775b0bc5b23a9e2319551d96891d860607a2bb2c4254acd'
 const MANIFEST_PATH = decodeURIComponent(new URL('./build-manifest.json', import.meta.url).pathname)
 
 // ── manifest derivation (single source of truth: core.ROLE_MANIFEST) ──────
@@ -4235,6 +4259,61 @@ async function loadAcceptance(fops, runDir) {
   return util.isPlainObject(file) ? file : null
 }
 
+async function assertRunArtifactPath(fops, runDir, target, requireFile = true) {
+  if (typeof fops.lstat !== 'function') throw new Error('Cannot attest symlink-freedom for run artifact ' + target + '.')
+  const relative = pathutil.relativePath(runDir, pathutil.resolveInside(runDir, target))
+  let current = runDir
+  for (const part of relative.split('/')) {
+    current = pathutil.join(current, part)
+    let info
+    try { info = await fops.lstat(current) } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'FS_NOT_OBSERVED') throw error
+    }
+    if (info?.type === 'symlink') throw new Error('Run artifact path contains a symbolic link: ' + relative + '.')
+    if (!info && requireFile) throw new Error('Cannot attest run artifact path: ' + relative + '.')
+  }
+}
+
+function passArtifactRole(destination) {
+  const match = /^pass_(\d{2,})\/(A|B|AB|critic|judge_(\d{2,}))\.(md|tex)$/.exec(destination)
+  if (!match) return null
+  const [, passText, name, judgeText, ext] = match
+  const pass = Number(passText)
+  const judge = judgeText === undefined ? null : Number(judgeText)
+  if (!Number.isSafeInteger(pass) || util.passName(pass) !== 'pass_' + passText) return null
+  if (judge !== null && (!Number.isSafeInteger(judge) || String(judge).padStart(2, '0') !== judgeText)) return null
+  if ((name === 'critic' || judge !== null) && ext !== 'md') return null
+  const author = ['research_author', 'research_literature_writer', 'research_abstract_writer', 'research_experiments_commentator']
+  const roles = judge !== null ? ['research_judge'] : name === 'critic' ? ['research_critic'] : name === 'AB' ? ['research_synthesizer'] : author
+  return { pass, judge, name, roles }
+}
+
+async function readPromotableAttempt(fops, runDir, outputRef, artifact) {
+  if (!util.isPlainObject(outputRef) || outputRef.complete !== true) throw new Error('A recorded complete outputRef is required for this pass artifact.')
+  const source = pathutil.resolveInside(runDir, outputRef.path)
+  const rel = pathutil.relativePath(runDir, source)
+  const match = /^packets\/role-attempts\/(lg-[a-f0-9]{24})\/(attempt-\d+)\.output\.txt$/.exec(rel)
+  if (!match) throw new Error('The outputRef must name a recorded text role attempt in this run.')
+  const [, groupId, id] = match
+  const group = pathutil.dirname(source)
+  const recordPath = pathutil.join(group, id + '.json')
+  const manifestPath = pathutil.join(group, 'manifest.json')
+  for (const target of [source, recordPath, manifestPath]) await assertRunArtifactPath(fops, runDir, target)
+  const record = await fops.readJson(recordPath)
+  const manifest = await fops.readJson(manifestPath)
+  const canonicalRecord = record?.kind === 'role-attempt' && core.validateRecord(record).ok && core.recordDigest(record) === record.digest
+  if (!canonicalRecord || record.logicalGroupId !== groupId || record.attemptId !== id || record.status !== 'terminal' || record.outcomeClass !== 'success' || manifest?.status !== 'succeeded' || manifest.selectedAttempt !== id || !record.outputRef?.complete || record.outputRef.hash !== outputRef.hash || record.outputRef.path !== source || record.pass !== artifact.pass || !artifact.roles.includes(record.role)) {
+    throw new Error('The outputRef does not match the selected complete role attempt for this pass artifact.')
+  }
+  const taskPath = pathutil.join(group, 'task.json')
+  if (artifact.judge !== null) await assertRunArtifactPath(fops, runDir, taskPath)
+  const task = artifact.judge === null ? null : await fops.readJson(taskPath)
+  if (artifact.judge !== null && (task?.kind !== 'role-task' || !core.validateRecord(task).ok || core.recordDigest(task) !== task.digest || task.logicalGroupId !== groupId || task.judge !== artifact.judge || task.pass !== record.pass || task.runDigest !== record.runDigest || task.role !== record.role || !task.judgeMapHash || !task.judgePacketHash)) {
+    throw new Error('The recorded task does not match the blind judge artifact.')
+  }
+  return { task, record }
+}
+
 // ── promote_artifact: the single hash-checked publication authority ────────
 // All accepted artifact publication goes through this helper (module scope
 // so the external test harness exercises the exact same code path).
@@ -4261,14 +4340,24 @@ async function promoteArtifact(params) {
   // Contract-bound promotion is destination-checked: the declared artifact
   // path is the only external destination; internal packets/ paths stay
   // open for runner and coordinator artifacts.
+  const passArtifact = passArtifactRole(pathutil.relativePath(runDir, destinationAbs))
+  const carryIncumbent = passArtifact?.name === 'A' && passArtifact.pass > 0 && !params.outputRef
+  if (carryIncumbent && (!sourceHash || !/^pass_\d{2,}\/(A|B|AB)\.(md|tex)$/.test(sourceRel) || Number(sourceRel.match(/^pass_(\d+)/)[1]) >= passArtifact.pass)) {
+    throw new Error('Carrying an incumbent requires the hash and path of a candidate from an earlier pass.')
+  }
+  if (passArtifact) {
+    await assertRunArtifactPath(params.fops, runDir, destinationAbs, false)
+    if (carryIncumbent) await assertRunArtifactPath(params.fops, runDir, sourceAbs)
+    else await readPromotableAttempt(params.fops, runDir, params.outputRef, passArtifact)
+  }
   const contractFile = await loadRunContract(params.fops, runDir)
   if (contractFile) {
     const declared = util.isPlainObject(contractFile.contract?.outputContract) && typeof contractFile.contract.outputContract.artifactPath === 'string'
       ? contractFile.contract.outputContract.artifactPath.trim()
       : ''
     const normalizedDestination = pathutil.normalize(destinationRel)
-    if (declared && normalizedDestination !== declared && !normalizedDestination.startsWith('packets/')) {
-      throw new Error('undeclared destination: this run is bound to node ' + contractFile.nodeId + ' and may promote only to the declared artifact path ' + declared + ' (or an internal packets/ path); got ' + destinationRel + '.')
+    if (declared && normalizedDestination !== declared && !normalizedDestination.startsWith('packets/') && !passArtifact) {
+      throw new Error('undeclared destination: this run is bound to node ' + contractFile.nodeId + ' and may promote only to the declared artifact path ' + declared + ' (or an internal packet or validated pass artifact); got ' + destinationRel + '.')
     }
   }
   // Symlink-freedom must be ATTESTED, not assumed: without an lstat adapter
@@ -4355,7 +4444,7 @@ function computeRunDigest(run, contractFile) {
       contractDigest: contractFile.contractDigest,
     })
   }
-  return core.digestOf({ runId: run?.runId ?? '', projectId: '', nodeId: '' })
+  return core.digestOf({ runId: run?.runId ?? '', projectId: run?.planning === true ? run.projectId ?? '' : '', nodeId: '' })
 }
 
 async function readRunAndDigest(fops, runDir) {
@@ -4679,10 +4768,25 @@ async function resolveTexProjectInputs(fops, roots, compileText) {
     }
     if (!files.has(chosen)) files.set(chosen, { relPath: chosen, sourceAbs: chosenAbs, kind })
   }
-  for (const target of needs.inputs) await record('input', target, true)
-  for (const target of needs.graphics) await record('graphic', target, true)
-  for (const target of needs.bibliographies) await record('bibliography', target, false)
-  for (const target of needs.packages) await record('style', target, false)
+  const scan = async (text) => {
+    const active = core.activeTexText(String(text))
+    const ownNeeds = core.texNeeds(active)
+    for (const target of ownNeeds.inputs) await record('input', target, true)
+    for (const target of ownNeeds.graphics) await record('graphic', target, true)
+    for (const match of active.matchAll(/\\(?:bibliography|addbibresource)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}/g)) {
+      for (const target of match[1].split(',')) await record('bibliography', target.trim(), false)
+    }
+    for (const target of ownNeeds.packages) await record('style', target, false)
+    for (const match of active.matchAll(/\\(?:documentclass|LoadClass)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/g)) await record('class', match[1], false)
+    for (const match of active.matchAll(/\\bibliographystyle\s*\{([^}]+)\}/g)) await record('bst', match[1].trim().replace(/(?:\.bst)?$/, '.bst'), false)
+  }
+  await scan(compileText)
+  // Map iteration also visits newly discovered files, with each name scanned once.
+  for (const file of files.values()) {
+    if (!['input', 'style', 'class'].includes(file.kind)) continue
+    const scanned = await readScanText(fops, file.sourceAbs)
+    if (!scanned.reason) await scan(scanned.text)
+  }
   return { roots: orderedRoots, files: [...files.values()].sort((left, right) => (left.relPath < right.relPath ? -1 : left.relPath > right.relPath ? 1 : 0)), problems, needs }
 }
 
@@ -4703,7 +4807,10 @@ async function materializeTexOverlay(fops, baseDir, overlayDirAbs, mainFile, mai
   }
   await fops.ensureDir(overlayDirAbs)
   await fops.writeJson(markerPath, { kind: 'owner-marker', owner: TEX_OVERLAY_OWNER, runDir: pathutil.relativePath(baseDir, pathutil.dirname(overlayDirAbs)), mainFile: String(mainFile) })
-  await fops.writeText(pathutil.resolveInside(overlayDirAbs, mainFile), String(mainText))
+  const mainAbs = pathutil.resolveInside(overlayDirAbs, mainFile)
+  await fops.ensureDir(pathutil.dirname(mainAbs))
+  if (mainText === null) await fops.copy(pathutil.resolveInside(pathutil.dirname(overlayDirAbs), mainFile), mainAbs)
+  else await fops.writeText(mainAbs, String(mainText))
   for (const file of files) {
     const destination = pathutil.resolveInside(overlayDirAbs, file.relPath)
     await fops.ensureDir(pathutil.dirname(destination))
@@ -4779,7 +4886,7 @@ async function strictTexBuild(fops, subprocessService, baseDir, dir, mainFile, o
   let output = null
   try {
     const latexmk = await resolveExecutable(subprocessService, 'latexmk')
-    const argv = [latexmk, '-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-recorder', '-outdir=' + scratchDir, mainFile]
+    const argv = [latexmk, ...(opts.recordProducts ? ['-norc'] : []), '-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-recorder', '-outdir=' + scratchDir, mainFile]
     const runBuild = async () => typeof fops.runCommand === 'function'
       // Confined path: the compiler runs under the invoking session's policy,
       // so a build cannot write outside the workspace that owns the run.
@@ -4809,6 +4916,9 @@ async function strictTexBuild(fops, subprocessService, baseDir, dir, mainFile, o
     const flsHash = await hashFile(fops, flsPath)
     const pdfHash = await hashFile(fops, scratchPdfPath)
     const flsText = opts.collectFlsText === true ? await readFileSafe(fops, flsPath) : null
+    if (result.exitCode === 0 && opts.recordProducts) {
+      await opts.recordProducts({ argv, scratchDir, scratchPdfPath, pdfHash, flsPath, flsHash, sourceDateEpoch })
+    }
     if (materializePdf && result.exitCode === 0 && pdfHash) await fops.copy(scratchPdfPath, destinationPdfPath)
     const failureEvidence = extractBuildFailure(String(result.stdout + result.stderr))
     output = {
@@ -4875,30 +4985,24 @@ async function renderPreview(fops, subprocessService, baseDir, runDir, opts = {}
   const main = String(opts.mainFile ?? 'final').replace(/\.(tex|pdf)$/i, '')
   const texPath = pathutil.resolveInside(runDir, main + '.tex')
   const pdfPath = pathutil.resolveInside(runDir, main + '.pdf')
-  if (!(await fops.exists(pdfPath))) {
-    if (!(await fops.exists(texPath))) {
-      throw new Error('No compiled PDF or TeX source found for "' + main + '" in the run directory.')
-    }
-    // The renderer needs the PDF next to the source, so this is the one call
-    // site that explicitly asks the strict build to materialize its product.
-    // It compiles in the PROJECT-context overlay (resolved inputs staged from
-    // the run dir / node run dirs / workspace) and copies only the finished PDF
-    // back: verification builds never materialize, and no source tree is
-    // mirrored into the run directory.
+  let build = null
+  let reusedBuild = false
+  if (await fops.exists(texPath)) {
     const contractFile = await loadRunContract(fops, runDir)
     const projectRunDirs = await projectSourceRunDirs(fops, baseDir, contractFile, runDir)
-    const sourceRoots = texProjectRoots(baseDir, runDir, projectRunDirs.slice(1))
-    const mainText = await readFileSafe(fops, texPath)
-    const resolution = await resolveTexProjectInputs(fops, sourceRoots, mainText)
-    if (resolution.problems.length > 0) throw new Error('preview build cannot resolve the project source: ' + resolution.problems.map((problem) => problem.message).join('; '))
-    const overlayDir = await materializeTexOverlay(fops, baseDir, defaultTexOverlayDir(runDir), main + '.tex', mainText, resolution.files)
-    try {
-      await strictTexBuild(fops, subprocessService, baseDir, runDir, main + '.tex', { materializePdf: true, compileDir: overlayDir, materializeDir: runDir })
-    } finally {
-      await removeTexOverlay(fops, overlayDir)
-    }
+    const roots = texProjectRoots(baseDir, runDir, projectRunDirs.slice(1))
+    const sourcePath = main + '.tex'
+    const sourceDateEpoch = planApprovalEpoch(contractFile?.contract)
+    const inputs = await snapshotTexInputs(fops, baseDir, runDir, roots, sourcePath)
+    build = await fops.readJson(texBuildRecordPath(runDir, sourcePath))
+    const problems = await texBuildProblems(fops, runDir, sourcePath, build, inputs, { sourceDateEpoch, roots, baseDir })
+    reusedBuild = problems.length === 0
+    if (!reusedBuild) build = await buildPreviewPdf(fops, subprocessService, baseDir, runDir, sourcePath, inputs, sourceDateEpoch)
+  } else if (!(await fops.exists(pdfPath))) {
+    throw new Error('No compiled PDF or TeX source found for "' + main + '" in the run directory.')
   }
-  if (!(await fops.exists(pdfPath))) throw new Error('Compiled PDF missing after build: ' + pdfPath)
+  const previewPdfHash = await hashFileOrThrow(fops, pdfPath, 'PDF for preview')
+  if (build && build.pdfHash !== previewPdfHash) throw new Error('Compiled PDF changed before rendering: ' + main + '.pdf')
   const dpi = Number.isInteger(opts.dpi) && opts.dpi >= 72 && opts.dpi <= 600 ? opts.dpi : 150
   const previewDir = pathutil.resolveInside(runDir, 'preview')
   const prefix = 'page'
@@ -4951,6 +5055,7 @@ async function renderPreview(fops, subprocessService, baseDir, runDir, opts = {}
     throw new Error(harness.describeCommandFailure(result, 'PDF render failed (' + renderer + ', exit ' + result.exitCode + ')'))
   }
 
+  if (await hashFile(fops, pdfPath) !== previewPdfHash) throw new Error('PDF changed while rendering: ' + main + '.pdf')
   const entries = (await fops.listDir(previewDir)).filter((entry) => !entry.dir && entry.name.toLowerCase().endsWith('.png'))
   const numeric = (name) => {
     const match = String(name).match(/(\d+)(?=\.png$)/i)
@@ -4974,6 +5079,9 @@ async function renderPreview(fops, subprocessService, baseDir, runDir, opts = {}
     ok: pageCount > 0,
     main,
     pdfPath: pathutil.relativePath(baseDir, pdfPath),
+    pdfHash: previewPdfHash,
+    build,
+    reusedBuild,
     previewDir: pathutil.relativePath(baseDir, previewDir),
     renderer,
     dpi,
@@ -5078,13 +5186,9 @@ async function identifyOwnerNode(fops, baseDir, plan, contractFile, currentNodeI
 // The exposed TeX master's run-relative path (bound canonical plan: first
 // declared .tex deliverable; unbound run: final.tex), or null when the
 // project exposes no TeX source.
-function exposedTexMasterRel(plan) {
-  if (plan) {
-    const pc = core.projectContract(plan)
-    const texPaths = (pc.deliverables ?? []).map(deliverableEntryPath).filter((p) => p && p.toLowerCase().endsWith('.tex'))
-    return texPaths.length > 0 ? texPaths[0] : null
-  }
-  return 'final.tex'
+function exposedTexMasterPaths(plan) {
+  if (!plan) return ['final.tex']
+  return (core.projectContract(plan).deliverables ?? []).map(deliverableEntryPath).filter((p) => p && /\.tex$/i.test(p))
 }
 
 // Acceptance precondition for the exposed TeX master (integration node):
@@ -5102,11 +5206,14 @@ async function exposedSourceUsability(fops, baseDir, runDir, contract, contractF
   // Legacy (marker absent): the frozen adapter selector exposes final.tex —
   // and an unreadable plan keeps that conservative default rather than
   // skipping the check.
-  const masterRel = exposedTexMasterRel(plan)
-  if (masterRel === null) return { ok: true, errors: [] }
-  let masterExists = false
-  try { masterExists = await fops.exists(pathutil.join(runDir, masterRel)) } catch { masterExists = false }
-  if (!masterExists) return { ok: true, errors: [] }
+  const errors = []
+  for (const masterRel of exposedTexMasterPaths(plan)) {
+    if (await fops.exists(pathutil.join(runDir, masterRel))) errors.push(...await exposedMasterProblems(fops, baseDir, runDir, contract, contractFile, plan, masterRel))
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+async function exposedMasterProblems(fops, baseDir, runDir, contract, contractFile, plan, masterRel) {
   const errors = []
   const masterText = await readFileSafe(fops, pathutil.join(runDir, masterRel))
   // Resolve against the PROJECT view (run dir + sibling node run dirs +
@@ -5134,41 +5241,127 @@ async function exposedSourceUsability(fops, baseDir, runDir, contract, contractF
     errors.push('unresolved \\ref target "' + target + '" in the exposed TeX source ' + masterRel
       + (owner ? ' (the label is defined in node ' + owner + ': include its fragment or move the reference)' : '') + '.')
   }
-  return { ok: errors.length === 0, errors }
+  return errors
 }
 
-// Plan WS4 (v8): capture the verified final build for a TeX run. The record
-// { sourcePath, sourceHash, flsPath?, flsHash?, pdfPath?, pdfHash? } names
-// the exposed final master (marker plan: first declared .tex deliverable;
-// legacy: final.tex), its recorder (<stem>.fls), and the exposed PDF. Fields
-// are present only for files that exist; publish-time rebuildable: true
-// re-hashes every recorded field.
-async function captureFinalBuild(fops, runDirAbs, plan) {
-  let sourceRel = 'final.tex'
-  let pdfRel = 'final.pdf'
-  if (plan) {
-    const pc = core.projectContract(plan)
-    const texPaths = (pc.deliverables ?? []).map(deliverableEntryPath).filter((p) => p && p.toLowerCase().endsWith('.tex'))
-    if (texPaths.length > 0) sourceRel = texPaths[0]
-    const pdfPaths = (pc.deliverables ?? []).map(deliverableEntryPath).filter((p) => p && p.toLowerCase().endsWith('.pdf'))
-    if (pdfPaths.length > 0) pdfRel = pdfPaths[0]
+const TEX_BUILD_RECORD_SUFFIX = '.autoresearch-build.json'
+
+function texBuildRecordPath(runDir, sourcePath) {
+  return pathutil.resolveInside(runDir, sourcePath.replace(/\.tex$/i, TEX_BUILD_RECORD_SUFFIX))
+}
+
+async function requiredTexBuilds(fops, roots, specPaths, rebuildable) {
+  const sources = new Set()
+  for (const rel of specPaths) {
+    if (/\.pdf$/i.test(rel)) sources.add(rel.replace(/\.pdf$/i, '.tex'))
+    if (!rebuildable || !/\.tex$/i.test(rel) || sources.has(rel)) continue
+    // A project may also expose supporting fragments. Only standalone
+    // sources have their own compiler products.
+    for (const root of roots) {
+      const read = await readScanText(fops, pathutil.resolveInside(root, rel))
+      if (read.reason) continue
+      const source = core.activeTexText(read.text)
+      if (/\\documentclass\b/.test(source) || /\\begin\s*\{\s*document\s*\}/.test(source)) sources.add(rel)
+      break
+    }
   }
-  const sourceAbs = pathutil.join(runDirAbs, sourceRel)
-  const sourceHash = await hashFile(fops, sourceAbs)
-  if (sourceHash === '') return null
-  const record = { sourcePath: sourceRel, sourceHash }
-  const flsRel = sourceRel.replace(/\.tex$/i, '') + '.fls'
-  const flsHash = await hashFile(fops, pathutil.join(runDirAbs, flsRel))
-  if (flsHash !== '') {
-    record.flsPath = flsRel
-    record.flsHash = flsHash
+  return [...sources].sort()
+}
+
+async function snapshotTexInputs(fops, baseDir, runDir, roots, sourcePath) {
+  const mainAbs = pathutil.resolveInside(runDir, sourcePath)
+  const mainHash = await hashFileOrThrow(fops, mainAbs, 'TeX build master ' + sourcePath)
+  const resolution = await resolveTexProjectInputs(fops, roots, await fops.readText(mainAbs))
+  if (resolution.problems.length > 0) throw new Error(resolution.problems.map((problem) => problem.message).join('; '))
+  const entries = [{ path: sourcePath, sourcePath: pathutil.relativePath(baseDir, mainAbs), hash: mainHash }]
+  const files = resolution.files.filter((file) => file.relPath !== sourcePath)
+  for (const { relPath, sourceAbs } of files) {
+    entries.push({ path: relPath, sourcePath: pathutil.relativePath(baseDir, sourceAbs), hash: await hashFileOrThrow(fops, sourceAbs, 'TeX build input ' + relPath) })
   }
-  const pdfHash = await hashFile(fops, pathutil.join(runDirAbs, pdfRel))
-  if (pdfHash !== '') {
-    record.pdfPath = pdfRel
-    record.pdfHash = pdfHash
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return { entries, files }
+}
+
+async function texBuildProblems(fops, runDir, sourcePath, build, snapshot, options = {}) {
+  if (!core.validTexBuildRecord(build) || build.sourcePath !== sourcePath) return ['missing or invalid TeX build lineage for ' + sourcePath]
+  const problems = []
+  if (Object.hasOwn(options, 'sourceDateEpoch') && build.sourceDateEpoch !== options.sourceDateEpoch) problems.push('TeX build epoch changed for ' + sourcePath)
+  if (snapshot) {
+    const current = new Map(snapshot.entries.map((entry) => [entry.path, entry]))
+    for (const entry of build.inputs) {
+      let actual = current.get(entry.path)
+      // Some local recorder inputs (e.g. fonts) are loaded by TeX without a
+      // literal reference in the master. Re-resolve their portable paths too.
+      if (!actual && entry.used && options.roots) {
+        const matches = []
+        for (const root of options.roots) {
+          const abs = pathutil.resolveInside(root, entry.path)
+          const hash = await hashFile(fops, abs)
+          if (hash) matches.push({ sourcePath: pathutil.relativePath(options.baseDir, abs), hash })
+        }
+        if (new Set(matches.map((match) => match.hash)).size === 1) actual = matches[0]
+      }
+      if (actual?.sourcePath !== entry.sourcePath || actual?.hash !== entry.hash) problems.push('TeX build input changed: ' + entry.path)
+      current.delete(entry.path)
+    }
+    for (const path of current.keys()) problems.push('new resolved TeX build input: ' + path)
   }
-  return record
+  for (const [path, expected] of [[build.pdfPath, build.pdfHash], [build.flsPath, build.flsHash]]) {
+    if (await hashFile(fops, pathutil.resolveInside(runDir, path)) !== expected) problems.push('finalBuild record is stale: ' + (path === build.pdfPath ? 'pdfPath ' : 'flsPath ') + path)
+  }
+  return problems
+}
+
+async function buildPreviewPdf(fops, subprocess, baseDir, runDir, sourcePath, snapshot, sourceDateEpoch) {
+  const overlayDir = defaultTexOverlayDir(runDir)
+  const trusted = await deriveTrustedTexRoots(fops)
+  let record = null
+  await materializeTexOverlay(fops, baseDir, overlayDir, sourcePath, null, snapshot.files)
+  try {
+    for (const input of snapshot.entries) {
+      if (await hashFile(fops, pathutil.resolveInside(overlayDir, input.path)) !== input.hash) throw new Error('TeX build input changed while staging: ' + input.path)
+    }
+    const verified = await strictTexBuild(fops, subprocess, baseDir, runDir, sourcePath, {
+      sourceDateEpoch, compileDir: overlayDir,
+      async recordProducts({ argv, scratchDir, scratchPdfPath, pdfHash, flsPath, flsHash }) {
+        if (!pdfHash || !flsHash) throw new Error('Strict TeX build did not produce both a PDF and recorder for ' + sourcePath)
+        const { inputs, system, outside } = parseFlsInputs(await fops.readText(flsPath), overlayDir, [overlayDir], trusted.roots)
+        const byPath = new Map(snapshot.entries.map((input) => [input.path, input]))
+        const used = new Set()
+        for (const input of inputs) {
+          if (relUnder(scratchDir, input.abs) !== null) continue
+          const rel = relUnder(overlayDir, input.abs)
+          if (!byPath.has(rel)) outside.push(input.raw)
+          else used.add(rel)
+        }
+        if (outside.length > 0) throw new Error('TeX recorder lists unresolved or non-relocatable inputs: ' + outside.join(', ') + '. Stage these inputs as project-local files or use the trusted TeX installation.')
+        if (!used.has(sourcePath)) throw new Error('TeX recorder did not record reading the build master ' + sourcePath)
+        for (const input of snapshot.entries) {
+          if (await hashFile(fops, pathutil.resolveInside(overlayDir, input.path)) !== input.hash || await hashFile(fops, pathutil.resolveInside(baseDir, input.sourcePath)) !== input.hash) throw new Error('TeX build input changed during compilation: ' + input.path)
+        }
+        // Retain an input-only recorder with portable local entries. Generated
+        // scratch products are excluded, and the raw recorder digest is retained.
+        const recorder = [...[...used].sort(), ...[...new Set(system)].sort()].map((input) => 'INPUT ' + input + '\n').join('')
+        const pdfPath = sourcePath.replace(/\.tex$/i, '.pdf')
+        const recorderPath = sourcePath.replace(/\.tex$/i, '.fls')
+        record = core.texBuildRecord({
+          sourcePath, pdfPath, pdfHash, flsPath: recorderPath, flsHash: core.sha256Text(recorder), recorderHash: flsHash,
+          command: argv.map((arg) => arg === '-outdir=' + scratchDir ? '-outdir=.autoresearch-compiler' : arg), sourceDateEpoch,
+          inputs: snapshot.entries.map((input) => ({ ...input, used: used.has(input.path) })),
+        })
+        await fops.copy(scratchPdfPath, pathutil.resolveInside(runDir, pdfPath))
+        await fops.writeText(pathutil.resolveInside(runDir, recorderPath), recorder)
+        // Write lineage last. An interrupted installation leaves a stale record
+        // that neither acceptance nor publication can reuse.
+        await fops.writeJson(texBuildRecordPath(runDir, sourcePath), record)
+      },
+    })
+    if (!verified.clean || !record) throw new Error('Strict TeX build for ' + sourcePath + ' failed with exit ' + verified.exitCode + ': ' + verified.logTail)
+    return record
+  } finally {
+    const cleanupError = await removeTexOverlay(fops, overlayDir)
+    if (cleanupError) throw new Error('TeX build overlay cleanup failed: ' + cleanupError)
+  }
 }
 
 // TeX system input paths allowed in a .fls without a workspace-local failure
@@ -5347,7 +5540,9 @@ async function resolveTexInputs(fops, runDir, mainRel, opts = {}) {
       const target = pathutil.normalize(rawTarget)
       const targetWithExt = /\.(tex|sty)$/i.test(target) ? target : target + '.tex'
       if (pathutil.isAbsolute(targetWithExt) || targetWithExt.includes('\\')) { unresolved.push(target + ' (path escapes the project roots)'); continue }
-      const rel = pathutil.normalize(pathutil.join(pathutil.dirname(item.rel), targetWithExt))
+      // TeX resolves ordinary inputs against the compiler working directory,
+      // even when the command occurs in a fragment in a subdirectory.
+      const rel = targetWithExt
       if (seen.has(rel) || seen.has(stripExt(rel))) continue
       seen.add(rel)
       seen.add(stripExt(rel))
@@ -6005,7 +6200,7 @@ resume.inferNextStep = async function (fops, runDir, run, history = []) {
     return { step: 'verification', action: 'Read autoreason_loop_checklist.md, finish evidence scouting, then write evidence/evidence_brief.md.' }
   }
   if (!await exists('pass_00/A.' + ext)) {
-    return { step: 'initial_report', action: 'Read autoreason_loop_checklist.md, spawn the logical author, then write pass_00/A.' + ext + '.' }
+    return { step: 'initial_report', action: 'Read autoreason_loop_checklist.md, run the author with pass=0, then promote its outputRef to pass_00/A.' + ext + '.' }
   }
 
   const historyPasses = history
@@ -6016,10 +6211,10 @@ resume.inferNextStep = async function (fops, runDir, run, history = []) {
   const pass = Math.max(configuredPass > 0 ? configuredPass : 1, newestHistoryPass > 0 ? newestHistoryPass : 1)
   const passDirName = util.passName(pass)
   const requiredArtifacts = [
-    { path: passDirName + '/A.' + ext, step: passDirName + '_critic', action: 'Read autoreason_loop_checklist.md, copy incumbent into ' + passDirName + '/A.' + ext + ', then spawn critic.' },
-    { path: passDirName + '/critic.md', step: passDirName + '_critic', action: 'Read autoreason_loop_checklist.md, spawn research_critic, then save critic.md.' },
-    { path: passDirName + '/B.' + ext, step: passDirName + '_author_b', action: 'Read autoreason_loop_checklist.md, spawn the logical author for B, then save B.' + ext + '.' },
-    { path: passDirName + '/AB.' + ext, step: passDirName + '_synthesis', action: 'Read autoreason_loop_checklist.md, spawn research_synthesizer, then save AB.' + ext + '.' },
+    { path: passDirName + '/A.' + ext, step: passDirName + '_critic', action: 'Read autoreason_loop_checklist.md, promote the previous pass winner into ' + passDirName + '/A.' + ext + ', then spawn critic.' },
+    { path: passDirName + '/critic.md', step: passDirName + '_critic', action: 'Read autoreason_loop_checklist.md, run research_critic for the current pass and promote its outputRef to critic.md.' },
+    { path: passDirName + '/B.' + ext, step: passDirName + '_author_b', action: 'Read autoreason_loop_checklist.md, run the author for the current pass and promote its outputRef to B.' + ext + '.' },
+    { path: passDirName + '/AB.' + ext, step: passDirName + '_synthesis', action: 'Read autoreason_loop_checklist.md, run research_synthesizer for the current pass and promote its outputRef to AB.' + ext + '.' },
   ]
   for (const artifact of requiredArtifacts) {
     if (!await exists(artifact.path)) return { step: artifact.step, action: artifact.action }
@@ -6031,17 +6226,17 @@ resume.inferNextStep = async function (fops, runDir, run, history = []) {
   for (let judge = 0; judge < judgeCount; judge += 1) {
     const judgeName = 'judge_' + String(judge).padStart(2, '0')
     if (!await exists(passDirName + '/' + judgeName + '.md')) {
-      return { step: passDirName + '_judging', action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates if judge packets/maps are missing, save judge prompts, spawn or rerun judge ' + judge + ', then save ' + passDirName + '/' + judgeName + '.md.' }
+      return { step: passDirName + '_judging', action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates if judge packets/maps are missing, replay the blind dispatch for judge ' + judge + ', then promote its outputRef to ' + passDirName + '/' + judgeName + '.md.' }
     }
   }
   for (let judge = 0; judge < judgeCount; judge += 1) {
     const judgeName = 'judge_' + String(judge).padStart(2, '0')
     if (!await exists(passDirName + '/' + judgeName + '_candidates.md') || !await exists(passDirName + '/' + judgeName + '_map.json')) {
-      return { step: passDirName + '_judging', action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates to regenerate missing judge packets/maps, then rerun the affected judge(s) and save judge_NN.md.' }
+      return { step: passDirName + '_judging', action: 'Read autoreason_loop_checklist.md, call autoresearch_anonymize_candidates to regenerate missing judge packets/maps, then replay the affected judge dispatches and promote their outputRefs to judge_NN.md.' }
     }
   }
   if (!await exists(passDirName + '/result.json')) {
-    return { step: passDirName + '_scoring', action: 'Read autoreason_loop_checklist.md, parse judge rankings, call autoresearch_score_borda, and write result.json.' }
+    return { step: passDirName + '_scoring', action: 'Read autoreason_loop_checklist.md, recover each judge outputRef by replaying its exact dispatch, call autoresearch_parse_ranking and autoresearch_score_borda, and write result.json.' }
   }
 
   const historyHasCurrentPass = history.some((entry) => Number(entry?.pass) === pass)
@@ -6068,7 +6263,7 @@ resume.inferNextStep = async function (fops, runDir, run, history = []) {
   const nextPassDir = util.passName(nextPass)
   return {
     step: nextPassDir + '_critic',
-    action: 'Pass ' + pass + ' is scored and stop criteria are not met. Start pass ' + nextPass + ': copy the current incumbent into ' + nextPassDir + '/A.' + ext + ', checkpoint currentPass=' + nextPass + ', then spawn research_critic.',
+    action: 'Pass ' + pass + ' is scored and stop criteria are not met. Start pass ' + nextPass + ': promote the previous pass winner into ' + nextPassDir + '/A.' + ext + ', checkpoint currentPass=' + nextPass + ', then spawn research_critic.',
     stopCriteriaMet: false,
   }
 }
@@ -6086,21 +6281,46 @@ function baseDirOfRunDir(runDir) {
 // journal is the authoritative completion gate; the coordinator-supplied hashes
 // bind the input digest only. Every non-integration node must be journal-'done'
 // AND carry non-empty contract/output/acceptance hashes.
-function preflightReadyNodes(plan, journal, nodeStates) {
-  const integrationId = plan?.integrationId ?? 'integration'
-  const entries = {}
-  for (const entry of Array.isArray(nodeStates) ? nodeStates : []) {
-    if (typeof entry?.nodeId === 'string' && entry.nodeId) entries[entry.nodeId] = entry
+function integrationEvidenceFence(plan, journal) {
+  const integrationId = plan.integrationId ?? 'integration'
+  return core.digestOf(plan.nodes.filter((node) => node.id !== integrationId).map(({ id }) => {
+    const entry = journal?.nodes?.[id]
+    return [id, entry?.status ?? '', entry?.nodeRevision ?? 1, entry?.runDir ?? '', entry?.receipts ?? [], entry?.causalHolds ?? []]
+  }))
+}
+
+async function readIntegrationInputs(fops, baseDir, plan, journal, live) {
+  const integrationId = plan.integrationId ?? 'integration'
+  const nodeStates = []
+  const problems = []
+  const upstream = plan.nodes.map(({ id }) => id).filter((id) => id !== integrationId)
+  const completion = await confirmedCompletions(journal, { ...live, projectId: plan.projectId, baseDir }, upstream)
+  if (journal?.project?.completionAuthority === 'linear' && !journal.project.linearProjectId) problems.push('The Linear project binding is incomplete.')
+  for (const { id: nodeId } of plan.nodes) {
+    if (nodeId === integrationId) continue
+    const entry = journal?.nodes?.[nodeId]
+    if (!isCompleted(journal, nodeId, completion.ids) || !entry.runDir || projectstate.hasCausalHold(entry)) {
+      problems.push(nodeId + ': ' + (completion.errors[nodeId] || 'requires a completed current run without causal holds.'))
+      continue
+    }
+    const runDir = pathutil.resolveInside(baseDir, entry.runDir)
+    const contract = await loadRunContract(fops, runDir)
+    if (!currentBoundContract(plan, contract, nodeId)) {
+      problems.push(nodeId + ': the run does not match the approved contract.')
+      continue
+    }
+    const acceptance = await loadAcceptance(fops, runDir)
+    const artifactPath = contract.contract.outputContract.artifactPath
+    const outputHash = await hashFile(fops, pathutil.resolveInside(runDir, artifactPath))
+    if (!outputHash || !core.acceptanceIsCurrent(acceptance, contract.contractDigest, outputHash)
+      || acceptance.nodeRevision !== (entry.nodeRevision ?? 1)
+      || !entry.receipts?.includes(acceptance.receiptHash) || !entry.receipts?.includes(outputHash)) {
+      problems.push(nodeId + ': accepted artifact or journal receipts are missing or stale. Reopen and re-accept the current evidence.')
+      continue
+    }
+    nodeStates.push({ nodeId, contractDigest: contract.contractDigest, outputHash, acceptanceHash: acceptance.receiptHash })
   }
-  const nodes = Array.isArray(plan?.nodes) ? plan.nodes.filter((node) => node.id !== integrationId) : []
-  if (nodes.length === 0) return false
-  for (const node of nodes) {
-    const journalNode = util.isPlainObject(journal?.nodes) ? journal.nodes[node.id] : undefined
-    if (!journalNode || journalNode.status !== 'done') return false
-    const entry = entries[node.id]
-    if (!entry || !entry.contractDigest || !entry.outputHash || !entry.acceptanceHash) return false
-  }
-  return true
+  return { problems, digest: problems.length ? null : core.computeInputDigest(core.projectContract(plan), nodeStates), fence: integrationEvidenceFence(plan, journal) }
 }
 
 // Reopen a node and every transitive downstream dependent in the state journal
@@ -6148,6 +6368,10 @@ async function resetDownstreamState(fops, baseDir, plan, nodeId, options = {}) {
         causalHolds: nextHolds,
         updatedAt: new Date().toISOString(),
       }
+      delete nodes[id].completionId
+      delete nodes[id].completionManifestDigest
+      delete nodes[id].projectionContextDigest
+      if (id === (plan.integrationId ?? 'integration') && state.integration) delete state.integration.inputDigest
       if (typeof state.project?.linearProjectId === 'string' && state.project.linearProjectId.trim()) {
         nodes[id].projectionStatus = 'pending'
         nodes[id].linearProjection = { projectId: state.project.linearProjectId, nodeId: id, status: nextStatus, blockedBy: nextHolds.flatMap((hold) => hold.blockedBy ?? []), reason: nextHolds.map((hold) => hold.reason).filter(Boolean).join('; '), updatedAt: nodes[id].updatedAt }
@@ -6477,36 +6701,6 @@ async function requestRevision(fops, baseDir, args) {
       // completed nodes preserved, integration epoch bumped.
       const resetClosure = core.computeReopenClosure(plan.plan, targetsNeedingReset)
       const now = new Date().toISOString()
-      const nodes = { ...stateNodes }
-      for (const id of resetClosure.closure) {
-        const entry = util.isPlainObject(nodes[id]) ? nodes[id] : {}
-        const isUserBlocked = entry.status === 'blocked'
-        const isTarget = targetsNeedingReset.includes(id)
-        const nextStatus = isUserBlocked ? 'blocked' : 'todo'
-        const blockerSet = resetClosure.blockers[id] ?? []
-        const keepHolds = isTarget || isUserBlocked
-        const nextHolds = keepHolds
-          ? (Array.isArray(entry.causalHolds) ? entry.causalHolds : [])
-          : [{ kind: 'causal-hold', nodeId: id, blockedBy: blockerSet, reason: 'upstream revision requested (feedback reopen); await fresh acceptance', sourceEventDigest: null }]
-        nodes[id] = {
-          ...entry,
-          status: nextStatus,
-          runDir: '',
-          runStatus: '',
-          currentStep: '',
-          currentPass: null,
-          hasFinal: false,
-          finalCommentId: '',
-          receipts: [],
-          nodeRevision: isTarget ? (Number(entry.nodeRevision) || 1) + 1 : (Number(entry.nodeRevision) || 1),
-          causalHolds: nextHolds,
-          updatedAt: now,
-        }
-        if (typeof state.project?.linearProjectId === 'string' && state.project.linearProjectId.trim()) {
-          nodes[id].projectionStatus = 'pending'
-          nodes[id].linearProjection = { projectId: state.project.linearProjectId, nodeId: id, status: nextStatus, blockedBy: nextHolds.flatMap((hold) => hold.blockedBy ?? []), reason: nextHolds.map((hold) => hold.reason).filter(Boolean).join('; '), updatedAt: now }
-        }
-      }
       // Every status change writes a NEW immutable version (phase-5 discipline):
       // the journal pointer advances to a real `resolving` record, never a status
       // the record does not carry. Written BEFORE the journal mutation and
@@ -6521,6 +6715,42 @@ async function requestRevision(fops, baseDir, args) {
       // concurrent writer loses the CAS rather than being overwritten by the
       // snapshot this handler built.
       const written = await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (fresh) => {
+        for (const id of resetClosure.closure) {
+          if (core.digestOf(fresh.nodes[id]) !== core.digestOf(stateNodes[id])) throw new Error('The revision closure changed before reset. Re-read and retry.')
+        }
+        const nodes = fresh.nodes
+        for (const id of resetClosure.closure) {
+          const entry = util.isPlainObject(nodes[id]) ? nodes[id] : {}
+          const isUserBlocked = entry.status === 'blocked'
+          const isTarget = targetsNeedingReset.includes(id)
+          const nextStatus = isUserBlocked ? 'blocked' : 'todo'
+          const blockerSet = resetClosure.blockers[id] ?? []
+          const keepHolds = isTarget || isUserBlocked
+          const nextHolds = keepHolds
+            ? (Array.isArray(entry.causalHolds) ? entry.causalHolds : [])
+            : [{ kind: 'causal-hold', nodeId: id, blockedBy: blockerSet, reason: 'upstream revision requested (feedback reopen); await fresh acceptance', sourceEventDigest: null }]
+          nodes[id] = {
+            ...entry,
+            status: nextStatus,
+            runDir: '',
+            runStatus: '',
+            currentStep: '',
+            currentPass: null,
+            hasFinal: false,
+            finalCommentId: '',
+            receipts: [],
+            nodeRevision: isTarget ? (Number(entry.nodeRevision) || 1) + 1 : (Number(entry.nodeRevision) || 1),
+            causalHolds: nextHolds,
+            updatedAt: now,
+          }
+          delete nodes[id].completionId
+          delete nodes[id].completionManifestDigest
+          delete nodes[id].projectionContextDigest
+          if (typeof fresh.project?.linearProjectId === 'string' && fresh.project.linearProjectId.trim()) {
+            nodes[id].projectionStatus = 'pending'
+            nodes[id].linearProjection = { projectId: fresh.project.linearProjectId, nodeId: id, status: nextStatus, blockedBy: nextHolds.flatMap((hold) => hold.blockedBy ?? []), reason: nextHolds.map((hold) => hold.reason).filter(Boolean).join('; '), updatedAt: now }
+          }
+        }
         const integration = { ...(util.isPlainObject(fresh.integration) ? fresh.integration : {}) }
         // Monotonic: a stale caller-supplied epoch can never rewind the
         // integration epoch (plan §8.3: new epoch = current + 1).
@@ -6530,8 +6760,8 @@ async function requestRevision(fops, baseDir, args) {
           if (!pointers.some((entry) => entry?.feedbackId === resolvingDigest)) pointers.push({ feedbackId: resolvingDigest, status: 'resolving' })
           integration.feedback = pointers
         }
+        if (resetClosure.closure.includes(plan.plan.integrationId)) integration.inputDigest = null
         fresh.integration = integration
-        fresh.nodes = nodes
       }, plan.artifactRoot)
       reset = { state: written.state, path: written.path, resetNodeIds: resetClosure.closure }
     }
@@ -6700,8 +6930,20 @@ scoring.anonymizeCandidates = async function (fops, params) {
   // §6.5). The harness cannot enforce read roots today — this is declared +
   // prompt defense, stated honestly in the role packet.
   for (const entry of built.judges) {
-    await fops.writeText(pathutil.resolveInside(runDir, entry.packetPath), entry.packetText)
-    await fops.writeJson(pathutil.resolveInside(runDir, entry.mapPath), entry.map)
+    const packetPath = pathutil.resolveInside(runDir, entry.packetPath)
+    const mapPath = pathutil.resolveInside(runDir, entry.mapPath)
+    const existingMap = await fops.exists(mapPath) ? await fops.readJson(mapPath) : null
+    if (existingMap?.kind === 'blind-packet') {
+      const { digest, createdAt, ...owned } = existingMap
+      const { digest: newDigest, createdAt: newCreatedAt, ...builtOwned } = entry.map
+      if (core.stableStringify(owned) === core.stableStringify(builtOwned) && core.recordDigest(existingMap) === digest && await fops.exists(packetPath) && core.sha256Text(await fops.readText(packetPath)) === entry.packetHash) {
+        entry.mapHash = digest
+        entry.dispatch.judgeMapHash = digest
+        continue
+      }
+    }
+    await fops.writeText(packetPath, entry.packetText)
+    await fops.writeJson(mapPath, entry.map)
   }
   return {
     runDir,
@@ -6725,7 +6967,7 @@ scoring.anonymizeCandidates = async function (fops, params) {
     provenanceStripped: built.provenanceStripped,
     scannedPatterns: built.scannedPatterns,
     findings: built.findings,
-    instruction: 'Use each judge_NN_candidates.md as the anonymized report block; pass the flat dispatch primitives (judgePacketPath, judgePacketHash, pass, judge, judgeCount, runDigest, contextDigest) to judge spawning. Candidate/report A/B/AB self-identifiers are scrubbed; do not include judge_NN_map.json in judge prompts.',
+    instruction: 'Use each judge_NN_candidates.md as the anonymized report block; pass the flat dispatch primitives (judgePacketPath, judgePacketHash, judgeMapHash, pass, judge, judgeCount, runDigest, contextDigest) to judge spawning. Candidate/report A/B/AB self-identifiers are scrubbed; do not include judge_NN_map.json in judge prompts.',
   }
 }
 
@@ -6928,7 +7170,7 @@ async function publishFinalDeliverables(fops, baseDir, runDir, run, contractFile
 // A failed REQUESTED publish THROWS from finalize: the run stays in-progress
 // and repairable (journal already merged), never a false success.
 
-const PUBLISH_DENYLIST_EXT = ['.aux', '.log', '.fls', '.out', '.toc', '.bbl', '.blg', '.fdb_latexmk', '.synctex.gz']
+const PUBLISH_DENYLIST_EXT = ['.aux', '.log', '.fls', '.out', '.toc', '.bbl', '.blg', '.fdb_latexmk', '.synctex.gz', TEX_BUILD_RECORD_SUFFIX]
 
 // Build byproducts, previews, and candidate trees never enter the product set.
 function isDenylistedRelPath(rel) {
@@ -6956,14 +7198,6 @@ function relUnder(rootAbs, absPath) {
   if (normalized === root) return ''
   if (!normalized.startsWith(root + '/')) return null
   return normalized.slice(root.length + 1)
-}
-
-function relUnderAny(absPath, roots) {
-  for (const root of roots) {
-    const rel = relUnder(root, absPath)
-    if (rel !== null && rel !== '') return rel
-  }
-  return null
 }
 
 // Parse the INPUT lines of an accepted latexmk -recorder .fls. Entries are
@@ -7189,6 +7423,10 @@ async function cleanupTempOwners(fops, baseDir, parentDirAbs, { ownerId, runId, 
     }
     if (marker.ownerId !== ownerId) {
       result.skipped.push({ name: entry.name, reason: 'not this owner (ownerId ' + marker.ownerId + ')' })
+      continue
+    }
+    if (marker.operation === 'publish-transaction') {
+      result.skipped.push({ name: entry.name, reason: 'publish staging is recovered only by the project publisher' })
       continue
     }
     const state = marker.state
@@ -7550,137 +7788,67 @@ async function computePublishSet(params) {
     }
   }
 
-  // ── new policy: rebuild closure (rebuildable: true only) ────────────────
-  if (rebuildable) {
-    if (!isTex) {
-      pushViolation('rebuild-finalbuild', 'rebuildable: true requires a TeX project (TeX is the only format with a dependency checker)', {
-        fix: 'set projectContract.rebuildable=false for a non-TeX project, or make the project a TeX build',
-      })
-    } else {
-      const fb = util.isPlainObject(acceptance?.finalBuild) ? acceptance.finalBuild : null
-      if (!fb || typeof fb.sourcePath !== 'string' || !fb.sourceHash || typeof fb.flsPath !== 'string' || !fb.flsHash) {
-        pushViolation('rebuild-finalbuild', 'rebuildable: true requires an accepted finalBuild record (sourcePath + sourceHash + flsPath + flsHash); the acceptance receipt does not carry one — the final build was not verified at acceptance time', {
-          fix: 're-record acceptance from a real verified build (autoresearch_record_acceptance runs the strict build and captures finalBuild), then re-finalize',
-        })
-      } else {
-        const safeBuildPath = (value, field) => {
-          if (!isSafeRelPath(value)) {
-            pushViolation('rebuild-finalbuild', 'finalBuild ' + field + ' must be a safe relative path under the run directory: ' + String(value), {
-              path: String(value),
-              fix: 're-record acceptance so the finalBuild record names run-relative artifact paths',
-            })
-            return pathutil.join(runDirAbs, '__invalid-final-build-path__')
-          }
-          return pathutil.resolveInside(runDirAbs, value)
-        }
-        const srcAbs = safeBuildPath(fb.sourcePath, 'sourcePath')
-        const srcHash = await hashFile(fops, srcAbs)
-        if (srcHash !== fb.sourceHash) {
-          pushViolation('rebuild-finalbuild', 'finalBuild record is stale: sourcePath ' + fb.sourcePath + ' changed after acceptance (recorded ' + String(fb.sourceHash).slice(0, 12) + '… now ' + (srcHash || 'missing').slice(0, 12) + '…); rebuild and re-accept', {
-            path: fb.sourcePath,
-            fix: 'rebuild the accepted source and re-record acceptance; a changed source invalidates the recorded finalBuild',
-          })
-        }
-        const flsAbs = safeBuildPath(fb.flsPath, 'flsPath')
-        const flsHash = await hashFile(fops, flsAbs)
-        if (flsHash !== fb.flsHash) {
-          pushViolation('rebuild-finalbuild', 'finalBuild record is stale: flsPath ' + fb.flsPath + ' changed after acceptance (recorded ' + String(fb.flsHash).slice(0, 12) + '… now ' + (flsHash || 'missing').slice(0, 12) + '…)', {
-            path: fb.flsPath,
-            fix: 'rebuild and re-record acceptance; the recorder file must be the one the accepted build produced',
-          })
-        } else if (srcHash === fb.sourceHash) {
-          const flsRead = await readScanText(fops, flsAbs)
-          if (flsRead.reason) {
-            pushViolation('rebuild-inputs', 'cannot parse the accepted recorder file ' + fb.flsPath + ': the file is ' + flsRead.reason, {
-              path: fb.flsPath,
-              fix: 'keep the accepted .fls as plain text next to the accepted build (it is the rebuild-closure input list)',
-            })
-          }
-          const parsed = parseFlsInputs(flsRead.text, runDirAbs, roots, trusted.roots)
-          const mainAbs = pathutil.normalize(srcAbs)
-          const closureTexts = []
-          const masterRead = await readScanText(fops, srcAbs)
-          closureTexts.push(masterRead.text)
-          for (const item of parsed.inputs) {
-            if (pathutil.normalize(item.abs) === mainAbs) continue
-            if (!await regularFile(item.abs)) {
-              pushViolation('rebuild-inputs', 'rebuild closure input missing: ' + item.raw + ' (recorded in ' + fb.flsPath + ' but absent from the integration run directory)', {
-                path: item.raw,
-                fix: 'restore or re-stage the input that the accepted build consumed, or rebuild and re-accept without it',
-              })
-              continue
-            }
-            const rel = relUnderAny(item.abs, roots)
-            if (rel === null || isDenylistedRelPath(rel)) continue
-            const scanned = await readScanText(fops, item.abs)
-            if (scanned.reason) {
-              // Bibliography extraction is a bonus scan on byte-hashed
-              // companions; the file still publishes byte-exactly. Report the
-              // shortfall instead of silently scanning ''.
-              warnings.push('bibliography scan skipped for ' + rel + ': the file is ' + scanned.reason + ' (it still publishes byte-exactly)')
-            }
-            closureTexts.push(scanned.text)
-            const silent = relUnder(runDirAbs, item.abs) !== null
-            await addEntry(rel, item.abs, 'rebuild', { requiredBy: 'rebuild(' + fb.flsPath + ')', silentDuplicate: silent })
-          }
-          for (const raw of parsed.outside) {
-            pushViolation('trusted-roots', 'non-relocatable rebuild input: ' + raw + ' (recorded in ' + fb.flsPath + ' but outside the trusted TeX roots and the publishing workspace). ' + trustedRootsRemedy, {
-              path: raw,
-              fix: trustedRootsRemedy,
-            })
-          }
-          // PDF pair is required iff the requested package exposes a .pdf.
-          const exposesPdf = specs.some((spec) => typeof spec?.path === 'string' && spec.path.toLowerCase().endsWith('.pdf'))
-          if (exposesPdf) {
-            if (typeof fb.pdfPath !== 'string' || !fb.pdfHash) {
-              pushViolation('rebuild-finalbuild', 'rebuildable: true requires the finalBuild PDF pair (pdfPath + pdfHash) because the deliverable set exposes a PDF', {
-                fix: 're-record acceptance from the strict build so the receipt carries the compiled PDF path and hash',
-              })
-            } else {
-              const pdfAbs = safeBuildPath(fb.pdfPath, 'pdfPath')
-              const pdfHash = await hashFile(fops, pdfAbs)
-              if (pdfHash !== fb.pdfHash) {
-                pushViolation('rebuild-finalbuild', 'finalBuild record is stale: pdfPath ' + fb.pdfPath + ' changed after acceptance (recorded ' + String(fb.pdfHash).slice(0, 12) + '… now ' + (pdfHash || 'missing').slice(0, 12) + '…)', {
-                  path: fb.pdfPath,
-                  fix: 'rebuild and re-record acceptance; the PDF pair must describe the accepted artifact bytes',
-                })
-              }
-            }
-          }
-          // Bibliography union across the master + the resolved closure.
-          for (const name of extractBibSources(closureTexts)) {
-            const candidates = name.toLowerCase().endsWith('.bib') ? [name] : [name, name + '.bib']
-            const matches = []
-            for (const root of roots) {
-              for (const candidate of candidates) {
-                if (!isSafeRelPath(candidate)) continue
-                const abs = pathutil.join(root, candidate)
-                if (await regularFile(abs)) matches.push(abs)
-              }
-            }
-            const unique = [...new Set(matches)]
-            if (unique.length === 0) {
-              pushViolation('rebuild-bibliography', 'rebuild bibliography source not found: ' + name + ' (looked in the integration run dir, node run dirs, and the workspace root)', {
-                path: name,
-                fix: 'stage the bibliography the ACTIVE source declares into one of the scanned roots: ' + scannedRoots.join(', '),
-              })
-              continue
-            }
-            const hashes = new Set()
-            for (const abs of unique) hashes.add(await hashFile(fops, abs))
-            if (hashes.size > 1) {
-              pushViolation('cross-run-name-collision', 'conflicting rebuild bibliography source ' + name + ': different content at ' + unique.map((abs) => pathutil.relativePath(baseDir, abs)).join(' and '), {
-                path: name,
-                fix: 'keep one same-named bibliography (or make the copies byte-identical) under the scanned roots: ' + scannedRoots.join(', '),
-              })
-              continue
-            }
-            if (unique.length > 1) warnings.push('rebuild bibliography source ' + name + ' found in multiple locations with identical content; published once')
-            const chosen = unique[0]
-            const rel = relUnderAny(chosen, roots)
-            await addEntry(rel ?? pathutil.basename(chosen), chosen, 'rebuild', { requiredBy: 'rebuild(bib:' + name + ')' })
-          }
-        }
+  // TeX PDF exposure always requires its exact accepted build. Rebuildable
+  // source exposure additionally publishes the recorded local input closure.
+  const buildFix = (sourcePath) => 'run autoresearch_render_preview with mainFile ' + JSON.stringify(sourcePath) + ', review the PDF, and re-record acceptance'
+  const requiredBuilds = await requiredTexBuilds(fops, roots, specs.map((spec) => spec.path), rebuildable)
+  if (rebuildable && (!isTex || requiredBuilds.length === 0)) {
+    pushViolation('rebuild-finalbuild', 'rebuildable: true requires an exposed TeX master or TeX PDF', {
+      fix: 'expose a TeX master or its PDF, or set projectContract.rebuildable=false',
+    })
+  }
+  if (isTex) for (const sourcePath of requiredBuilds) {
+    const matches = Array.isArray(acceptance?.finalBuilds) ? acceptance.finalBuilds.filter((build) => build?.sourcePath === sourcePath) : []
+    const build = matches.length === 1 ? matches[0] : null
+    if (!core.validTexBuildRecord(build)) {
+      pushViolation('rebuild-finalbuild', 'missing accepted TeX build lineage for ' + sourcePath, { path: sourcePath, fix: buildFix(sourcePath) })
+      continue
+    }
+    let snapshot
+    try {
+      snapshot = await snapshotTexInputs(fops, baseDir, runDirAbs, roots, sourcePath)
+    } catch (error) {
+      pushViolation('rebuild-inputs', 'cannot resolve accepted TeX build inputs for ' + sourcePath + ': ' + error.message, { path: sourcePath, fix: buildFix(sourcePath) })
+    }
+    for (const problem of await texBuildProblems(fops, runDirAbs, sourcePath, build, snapshot, { baseDir, roots })) {
+      pushViolation('rebuild-finalbuild', problem, { path: sourcePath, fix: buildFix(sourcePath) })
+    }
+    for (const path of [build.pdfPath, build.sourcePath]) {
+      if (!specs.some((spec) => spec.path === path)) continue
+      const entry = destIndex.get(path)
+      const hash = path === build.pdfPath ? build.pdfHash : build.inputs.find((input) => input.path === sourcePath).hash
+      if (entry && entry.hash !== hash) pushViolation('rebuild-finalbuild', 'declared deliverable does not match its accepted build: ' + path, { path, fix: buildFix(sourcePath) })
+    }
+    const recorderRead = await readScanText(fops, pathutil.resolveInside(runDirAbs, build.flsPath))
+    const parsed = parseFlsInputs(recorderRead.text, runDirAbs, [runDirAbs], trusted.roots)
+    for (const path of parsed.outside) {
+      pushViolation('trusted-roots', 'non-relocatable rebuild input: ' + path + '. ' + trustedRootsRemedy, { path, fix: trustedRootsRemedy })
+    }
+    const local = new Set(parsed.inputs.map((input) => relUnder(runDirAbs, input.abs)))
+    const used = new Set(build.inputs.filter((input) => input.used).map((input) => input.path))
+    if (recorderRead.reason || local.size !== used.size || [...used].some((path) => !local.has(path))) {
+      pushViolation('rebuild-inputs', 'recorder does not match the accepted local build inputs for ' + sourcePath, { path: build.flsPath, fix: buildFix(sourcePath) })
+    }
+    if (!rebuildable || !snapshot) continue
+    closureSource = 'rebuild'
+    const closureTexts = []
+    for (const input of build.inputs) {
+      if (!input.used && !/\.(?:bib|bst)$/i.test(input.path)) continue
+      const abs = pathutil.resolveInside(baseDir, input.sourcePath)
+      const scanned = await readScanText(fops, abs)
+      closureTexts.push(scanned.text)
+      if (input.path === sourcePath && !destIndex.has(input.path)) continue
+      if (isDenylistedRelPath(input.path)) {
+        pushViolation('rebuild-inputs', 'required TeX input is denied from publication: ' + input.path, { path: input.path, fix: 'move the input to a publishable path and rebuild' })
+        continue
+      }
+      if (scanned.reason) warnings.push('bibliography scan skipped for ' + input.path + ': the file is ' + scanned.reason + ' (it still publishes byte-exactly)')
+      await addEntry(input.path, abs, 'rebuild', { requiredBy: 'rebuild(' + build.flsPath + ')', silentDuplicate: true })
+      if (destIndex.get(input.path)?.hash !== input.hash) pushViolation('rebuild-inputs', 'publish input does not match the accepted build: ' + input.path, { path: input.path, fix: buildFix(sourcePath) })
+    }
+    for (const name of extractBibSources(closureTexts)) {
+      if (!build.inputs.some((input) => texReferenceCandidates('bibliography', name).includes(input.path))) {
+        pushViolation('rebuild-bibliography', 'rebuild bibliography source not found: ' + name, { path: name, fix: 'stage the bibliography in the project tree and ' + buildFix(sourcePath) })
       }
     }
   }
@@ -7736,8 +7904,8 @@ async function computePublishSet(params) {
 // Issue §2: ONE destination preflight path. The publisher and the read-only
 // preflight tool call the same three read-only functions below, so a check can
 // never exist in one and drift from the other. Nothing here writes: a crashed
-// transaction of this run is REPORTED (with the journal it would restore),
-// never recovered from this path.
+// transaction of this project is reported with its journal. Only the
+// publisher holding the project lock may recover it.
 async function inspectPublishDestination(fops, baseDir, outputRoot, projectId, opts = {}) {
   const warnings = []
   const violations = []
@@ -7842,23 +8010,26 @@ async function inspectPublishDestination(fops, baseDir, outputRoot, projectId, o
       if (typeof entry?.path === 'string' && entry.path !== 'MANIFEST.json' && typeof entry.hash === 'string') priorManaged.set(entry.path, entry.hash)
     }
     if (runId) {
-      stagingAbs = pathutil.join(outputsAbs, tempStagingName(runId))
+      stagingAbs = pathutil.join(outputsAbs, TEMP_STAGING_PREFIX + core.digestOf(projectId))
       filesAbs = pathutil.join(stagingAbs, 'files')
       backupAbs = pathutil.join(stagingAbs, 'backup')
-      priorMarker = await readTempMarker(fops, stagingAbs)
-      if (priorMarker !== null) {
-        if (priorMarker.ownerId !== runId) {
-          pushViolation('destination-occupancy', 'another run owns the publish transaction for ' + projectId + ' (owner ' + priorMarker.ownerId + ', state ' + priorMarker.state + '); recover it after that run completes or its lease expires', {
-            path: pathutil.relativePath(baseDir, stagingAbs),
-            fix: 'let the owning run finish or let its staging lease expire, then retry',
-          })
-        } else if (priorMarker.state !== 'committed') {
+      if (!opts.skipStagingInspection) {
+        const stagingInfo = await fops.lstat(stagingAbs)
+        if (stagingInfo && stagingInfo.type !== 'directory') {
+          pushViolation('destination-occupancy', 'project publish staging is not a regular directory', { path: stagingAbs })
+        } else if (stagingInfo) {
+          priorMarker = await readTempMarker(fops, stagingAbs)
           recoveryJournal = await readTempJournal(fops, stagingAbs)
-          if (recoveryJournal && Array.isArray(recoveryJournal.backups) && Array.isArray(recoveryJournal.installedNew)) {
-            warnings.push('a crashed publish transaction of this run is pending recovery; finalize restores it before publishing')
-            for (const item of Array.isArray(recoveryJournal.snapshot) ? recoveryJournal.snapshot : []) {
+          if (priorMarker?.projectId !== projectId || priorMarker?.operation !== 'publish-transaction') {
+            pushViolation('destination-occupancy', 'project publish staging has no matching transaction marker', { path: stagingAbs })
+          } else if (priorMarker.state === 'installing' && (!recoveryJournal || recoveryJournal.projectId !== projectId || recoveryJournal.runId !== priorMarker.runId || !Array.isArray(recoveryJournal.backups) || !Array.isArray(recoveryJournal.installedNew))) {
+            pushViolation('destination-occupancy', 'interrupted project publish has no matching rollback journal', { path: stagingAbs })
+          } else if (priorMarker.state === 'installing') {
+            warnings.push('an interrupted project publish may need recovery from run ' + priorMarker.runId)
+            for (const item of recoveryJournal.snapshot ?? []) {
               if (typeof item?.path === 'string' && item.path !== 'MANIFEST.json') recoveredOwned.add(item.path)
             }
+            for (const path of recoveryJournal.installedNew) recoveredOwned.add(path)
           }
         }
       }
@@ -7977,7 +8148,64 @@ async function preflightPublishDestination(fops, baseDir, outputRoot, projectId,
 // be modified) are backed up first, MANIFEST v8 is written last, and a
 // failure restores the snapshot and removes newly created files. Unmanaged
 // destination files are recorded in preservedExisting and never pruned.
+// Keep the advisory lock on a stable inode. The child holds it until the
+// caller closes stdin (including when the coordinator process crashes).
+// Tool cancellation must not terminate the lock holder before rollback ends.
+export async function withNativePublishLock(lockPath, spawnLock, task) {
+  const child = await spawnLock(['flock', '-n', '-E', '73', lockPath, '/bin/sh', '-c', 'printf "ready\\n"; IFS= read -r line || :'])
+  const settled = child.done.then((outcome) => ({ outcome }), (error) => ({ error }))
+  try {
+    if (!child.stdin || !child.stdout) throw new Error('publish lock runner requires stdin and stdout pipes')
+    child.stdin.on('error', () => {}) // child may exit before EOF on contention
+    const ready = new Promise((resolve) => {
+      let output = ''
+      child.stdout.on('data', (chunk) => {
+        output += String(chunk)
+        if (output.length >= 6) resolve(output === 'ready\n')
+      })
+      child.stdout.once('error', () => resolve(false))
+      child.stdout.once('end', () => resolve(false))
+    })
+    const acquired = await Promise.race([ready, settled.then(() => false)])
+    if (!acquired) {
+      child.stdin.end()
+      const { outcome, error } = await settled
+      if (outcome?.exitCode === 73) throw new Error('another publisher is active for this project; retry after it finishes')
+      const stderr = await harness.readCollected(child.collected?.stderr)
+      throw new Error('cannot acquire project publish lock: ' + (error?.message || stderr.text.trim() || 'flock exited ' + outcome?.exitCode))
+    }
+    return await task()
+  } finally {
+    child.stdin?.end()
+    await settled
+  }
+}
+
 async function publishProjectDeliverables(fops, baseDir, outputRoot, projectId, computed, opts = {}) {
+  const fail = (errors) => ({ ok: false, errors, warnings: [...(computed.warnings ?? [])], published: [], copied: [], preservedExisting: [], cleanupErrors: [] })
+  if (!computed.ok) return fail(computed.errors)
+  try {
+    const inspected = await inspectPublishDestination(fops, baseDir, outputRoot, projectId, { runId: String(opts.runId ?? ''), skipStagingInspection: true })
+    if (!inspected.ok) return fail(inspected.violations.map(({ message }) => message))
+    if (typeof fops.withPublishLock !== 'function') throw new Error('filesystem adapter does not support project publish locking')
+    if (opts.recoverOnly && !inspected.outputsExists) return fail(['Expected published outputs root is missing.'])
+    if (!inspected.outputsExists) {
+      const check = await preflightPublishEntries(fops, baseDir, inspected.projectDirAbs, computed, inspected)
+      if (!check.ok) return fail(check.violations.map(({ message }) => message))
+      await fops.ensureDir(inspected.outputsAbs)
+    }
+    // The inode remains in the outputs parent. Unlinking it after release
+    // would allow two processes to lock different inodes at the same path.
+    const lockPath = pathutil.join(inspected.outputsAbs, '.publish-lock-' + core.digestOf(projectId))
+    const info = await fops.lstat(lockPath)
+    if (info && info.type !== 'file') throw new Error('project publish lock path is not a regular file')
+    return await fops.withPublishLock(lockPath, () => publishProjectDeliverablesLocked(fops, baseDir, outputRoot, projectId, computed, opts))
+  } catch (error) {
+    return fail([error?.message ?? String(error)])
+  }
+}
+
+async function publishProjectDeliverablesLocked(fops, baseDir, outputRoot, projectId, computed, opts = {}) {
   const now = Number.isFinite(opts.now) ? opts.now : Date.now()
   const iso = (ts) => new Date(ts).toISOString()
   const warnings = [...(computed.warnings ?? [])]
@@ -7990,26 +8218,43 @@ async function publishProjectDeliverables(fops, baseDir, outputRoot, projectId, 
   // projectId/run owner, the outputs root and project directory (regular
   // non-symlink directories inside the workspace), the prior MANIFEST
   // ownership map, and any crashed transaction of OURS.
-  const inspected = await inspectPublishDestination(fops, baseDir, outputRoot, projectId, { runId })
+  let inspected = await inspectPublishDestination(fops, baseDir, outputRoot, projectId, { runId })
   warnings.push(...inspected.warnings)
   if (!inspected.ok) return fail(inspected.violations.map((violation) => violation.message))
-  const {
-    outputsAbs, projectDirAbs, outputsExists, projectDirExists, manifestDestAbs,
-    priorManifest, priorManaged, stagingAbs, filesAbs, backupAbs,
-    priorMarker, recoveryJournal, recoveredOwned,
-  } = inspected
   const removeTree = async (dirAbs) => { await removeTempTree(fops, baseDir, dirAbs) }
+  const journalConfirmsRelease = async (journal, manifestPath) => {
+    if (!journal?.candidateManifestDigest) return false
+    if (typeof opts.readCommittedManifestDigest !== 'function') {
+      if (journal.commitsProjectState) throw new Error('cannot verify interrupted publish: fresh project journal reader is unavailable')
+      return false
+    }
+    if (await opts.readCommittedManifestDigest({ candidateManifestDigest: journal.candidateManifestDigest, runId: journal.runId }) !== journal.candidateManifestDigest) return false
+    if (await hashFile(fops, manifestPath) !== journal.candidateManifestDigest) {
+      throw new Error('committed publish manifest differs from the journal digest; staging retained for inspection')
+    }
+    return true
+  }
 
-  // Recover a previous transaction of OURS (crash/retry of the same run): a
-  // mutation, performed only AFTER the read-only preflight passed. Restored
-  // files are ours, so the occupancy check treats them as known instead of as
-  // unmanaged occupancy.
-  if (priorMarker !== null) {
-    if (recoveryJournal && Array.isArray(recoveryJournal.backups) && Array.isArray(recoveryJournal.installedNew)) {
-      await restoreFromJournal(fops, baseDir, projectDirAbs, recoveryJournal, backupAbs, warnings)
+  // A later run owns recovery of this project's interrupted publish. Re-read
+  // MANIFEST, occupancy and the project directory after rollback since the
+  // interrupted transaction may have installed a different MANIFEST already.
+  if (inspected.priorMarker !== null) {
+    const { priorMarker, recoveryJournal, manifestDestAbs, projectDirAbs, backupAbs, stagingAbs } = inspected
+    if (priorMarker.state === 'installing' && !await journalConfirmsRelease(recoveryJournal, manifestDestAbs)) {
+      if (opts.recoverOnly) return fail(['The staged transaction cannot be confirmed against the current project journal.'])
+      await restoreFromJournal(fops, projectDirAbs, recoveryJournal, backupAbs)
     }
     await removeTree(stagingAbs)
+    inspected = await inspectPublishDestination(fops, baseDir, outputRoot, projectId, { runId })
+    if (!inspected.ok) return fail(inspected.violations.map((violation) => violation.message))
   }
+  if (opts.recoverOnly) {
+    return { ok: true, skipped: true, reason: 'This publication was already prepared for the same completion.', warnings }
+  }
+  const {
+    outputsAbs, projectDirAbs, outputsExists, projectDirExists, manifestDestAbs,
+    priorManifest, priorManaged, stagingAbs, filesAbs, backupAbs, recoveredOwned,
+  } = inspected
   // The outputs root is created only after every read-only check passed.
   if (!outputsExists && typeof fops.ensureDir === 'function') await fops.ensureDir(outputsAbs)
 
@@ -8184,9 +8429,19 @@ async function publishProjectDeliverables(fops, baseDir, outputRoot, projectId, 
       }
       await fops.copy(stagedManifestAbs, manifestDestAbs)
     }
-    await fops.writeJson(pathutil.join(stagingAbs, 'journal.json'), journal)
-    await writeTempMarker(fops, stagingAbs, { ...marker, state: 'committed' })
-    await removeTree(stagingAbs)
+    if (opts.beforeCommit) {
+      journal.commitsProjectState = true
+      journal.candidateManifestDigest = await hashFileOrThrow(fops, manifestDestAbs, 'candidate publish manifest')
+      await persistJournal()
+      await opts.beforeCommit(manifestDestAbs)
+    }
+    const cleanupErrors = []
+    try {
+      await writeTempMarker(fops, stagingAbs, { ...marker, state: 'committed' })
+      await removeTree(stagingAbs)
+    } catch (error) {
+      cleanupErrors.push('release committed; staging cleanup pending: ' + (error?.message ?? error))
+    }
     return {
       ok: true,
       errors: [],
@@ -8197,15 +8452,26 @@ async function publishProjectDeliverables(fops, baseDir, outputRoot, projectId, 
       copied,
       manifestWritten: manifestChanged,
       preservedExisting,
+      cleanupErrors,
     }
   } catch (error) {
     const message = (error?.message ?? error) + ''
-    await restoreFromJournal(fops, baseDir, projectDirAbs, journal, backupAbs, warnings)
     try {
-      await fops.writeJson(pathutil.join(stagingAbs, 'journal.json'), journal)
+      // mutateState reports PROJECT_STATE_CONFLICT only after a definite
+      // non-write. For ambiguous failures, re-read before touching the files.
+      if (error?.code !== 'PROJECT_STATE_CONFLICT' && await journalConfirmsRelease(journal, manifestDestAbs)) {
+        return {
+          ok: true, errors: [], warnings, closureSource: computed.closureSource,
+          outputDir: pathutil.relativePath(baseDir, projectDirAbs), published, copied,
+          cleanupErrors: ['project journal confirms publication; staging cleanup pending: ' + message],
+        }
+      }
+      await restoreFromJournal(fops, projectDirAbs, journal, backupAbs)
       await writeTempMarker(fops, stagingAbs, { ...marker, state: 'retained', error: message, expiresAt: iso(now + TEMP_RETENTION_TTL_MS) })
-    } catch {}
-    return { ok: false, errors: [message], warnings, published: [], copied: [], preservedExisting: [], cleanupErrors: [] }
+      return fail([message])
+    } catch (recoveryError) {
+      return fail([message, 'publication recovery deferred with journal retained: ' + (recoveryError?.message ?? recoveryError)])
+    }
   }
 }
 
@@ -8213,31 +8479,45 @@ async function publishProjectDeliverables(fops, baseDir, outputRoot, projectId, 
 // Hash-checked rollback: restore every backed-up destination from the
 // journal's backup tree (verified against the snapshot hash when one exists)
 // and remove every file this transaction newly created.
-async function restoreFromJournal(fops, baseDir, projectDirAbs, journal, backupAbs, warnings) {
-  if (!util.isPlainObject(journal)) return
-  for (const path of Array.isArray(journal.backups) ? journal.backups : []) {
-    if (!isSafeRelPath(path)) continue
-    const backupAbsPath = pathutil.join(backupAbs, path)
-    const destAbs = pathutil.join(projectDirAbs, path)
-    let backupExists = false
-    try { backupExists = await fops.stat(backupAbsPath) !== undefined } catch { backupExists = false }
-    if (!backupExists) continue
-    const snapshotHash = (Array.isArray(journal.snapshot) ? journal.snapshot : []).find((item) => item.path === path)?.hash
-    const backupHash = await hashFile(fops, backupAbsPath)
-    if (typeof snapshotHash === 'string' && snapshotHash !== '' && backupHash !== snapshotHash) {
-      warnings.push('rollback: backup verification mismatch for ' + path + ' (kept current destination)')
-      continue
-    }
-    await fops.ensureDir(pathutil.dirname(destAbs))
-    await fops.copy(backupAbsPath, destAbs)
+async function restoreFromJournal(fops, projectDirAbs, journal, backupAbs) {
+  if (!Array.isArray(journal?.snapshot) || !Array.isArray(journal.backups) || !Array.isArray(journal.installedNew)) {
+    throw new Error('rollback journal is incomplete')
   }
-  for (const path of Array.isArray(journal.installedNew) ? journal.installedNew : []) {
-    if (!isSafeRelPath(path)) continue
-    const destAbs = pathutil.join(projectDirAbs, path)
-    const snapshot = (Array.isArray(journal.snapshot) ? journal.snapshot : []).find((item) => item.path === path)
-    if (snapshot && snapshot.hash !== '') continue // pre-existing file, not ours
-    try { await fops.stat(destAbs) } catch { continue }
-    await fops.remove(destAbs)
+  const snapshot = new Map(journal.snapshot.map(({ path, hash }) => [path, hash]))
+  const checkedPath = async (root, rel) => {
+    if (!isSafeRelPath(rel)) throw new Error('unsafe path in publish rollback journal: ' + rel)
+    const segments = rel.split('/')
+    let current = root
+    for (const [index, segment] of ['', ...segments].entries()) {
+      current = pathutil.join(current, segment)
+      const info = await fops.lstat(current)
+      if (info && info.type !== (index === segments.length ? 'file' : 'directory')) {
+        throw new Error('unexpected file type in publish rollback path: ' + current)
+      }
+    }
+    return current
+  }
+  const restores = []
+  const removals = []
+  for (const path of journal.backups) {
+    const source = await checkedPath(backupAbs, path)
+    const destination = await checkedPath(projectDirAbs, path)
+    const backupHash = await hashFile(fops, source)
+    if (!backupHash || (snapshot.get(path) && backupHash !== snapshot.get(path))) {
+      throw new Error('rollback backup missing or hash verification failed for ' + path)
+    }
+    restores.push({ source, destination })
+  }
+  for (const path of journal.installedNew) {
+    if (snapshot.get(path)) continue
+    removals.push(await checkedPath(projectDirAbs, path))
+  }
+  for (const { source, destination } of restores) {
+    await fops.ensureDir(pathutil.dirname(destination))
+    await fops.copy(source, destination)
+  }
+  for (const destination of removals) {
+    if (await fops.lstat(destination)) await fops.remove(destination)
   }
 }
 
@@ -8283,65 +8563,6 @@ async function deriveNodeCompletionFields(baseDir, runDirAbs, acceptance, output
   }
 }
 
-async function syncJournalNode(fops, baseDir, contractFile, runDirAbs, acceptance, outputHash, contextDigest = null) {
-  const artifactRoot = typeof contractFile.artifactRoot === 'string' && contractFile.artifactRoot ? contractFile.artifactRoot : '.research-agent'
-  const loadedPlan = await projectstate.loadPlan(fops, baseDir, contractFile.projectId, artifactRoot)
-  if (!loadedPlan.ok) {
-    return { ok: true, action: 'skipped', reason: 'plan-unavailable: ' + loadedPlan.error }
-  }
-  const loadedState = await projectstate.loadState(fops, baseDir, contractFile.projectId, loadedPlan.plan, loadedPlan.artifactRoot)
-  const state = loadedState.state
-  const existing = util.isPlainObject(state.nodes?.[contractFile.nodeId])
-    ? state.nodes[contractFile.nodeId]
-    : projectstate.emptyState(loadedPlan.plan).nodes[contractFile.nodeId]
-  const now = new Date().toISOString()
-  const desiredRest = await deriveNodeCompletionFields(baseDir, runDirAbs, acceptance, outputHash)
-  if (core.isContextDigest(contextDigest)) {
-    // Plan §7.4: completion is anchored to the Linear context digest the
-    // coordinator freshly queried — a pointer/checksum, never a copy of the
-    // block itself (plan §7.1).
-    desiredRest.contextDigest = contextDigest
-    desiredRest.contextDigestAt = now
-  }
-  // Idempotent: repeat finalize with an already-final entry is a no-op
-  // (updatedAt only moves when something else changes). contextDigestAt is a
-  // timestamp anchor and never forces a rewrite on its own.
-  const alreadyCurrent = Object.keys(desiredRest).every((key) => key === 'contextDigestAt' || core.stableStringify(existing[key]) === core.stableStringify(desiredRest[key]))
-  if (alreadyCurrent) {
-    return { ok: true, action: 'current', nodeId: contractFile.nodeId }
-  }
-  const merged = { ...existing, ...desiredRest, updatedAt: new Date().toISOString() }
-  state.nodes[contractFile.nodeId] = merged
-  await projectstate.saveState(fops, baseDir, contractFile.projectId, state, loadedPlan.artifactRoot, loadedState.path)
-  return { ok: true, action: 'merged', nodeId: contractFile.nodeId, path: pathutil.relativePath(baseDir, loadedState.path) }
-}
-
-// Plan §8.4: record the last-known-good integration pointer in the state
-// journal after a successful integration publish. Operational digests and
-// identifiers only — never a narrative copy of any Linear context.
-async function recordLastKnownGood(fops, baseDir, loadedPlan, { manifestDigest, inputDigest, runId }) {
-  // The mutation is re-applied to the state mutateState reads, so a concurrent
-  // writer loses the CAS instead of being overwritten by this snapshot.
-  await projectstate.mutateState(fops, baseDir, loadedPlan.plan.projectId, loadedPlan.plan, (state) => {
-    const integration = { ...(util.isPlainObject(state.integration) ? state.integration : {}) }
-    integration.lastKnownGood = {
-      manifestDigest: String(manifestDigest ?? ''),
-      inputDigest: typeof inputDigest === 'string' && inputDigest ? inputDigest : null,
-      publishedAt: new Date().toISOString(),
-      runId: String(runId ?? ''),
-    }
-    state.integration = integration
-  }, loadedPlan.artifactRoot)
-  const settled = await projectstate.loadState(fops, baseDir, loadedPlan.plan.projectId, loadedPlan.plan, loadedPlan.artifactRoot)
-  return settled.state.integration.lastKnownGood
-}
-
-// Plan §8.1 / issue §8.1(1): the integration input digest is computed by
-// autoresearch_integration_preflight, which persists it in the journal
-// (state.integration.inputDigest). finalize may omit the argument — then the
-// persisted value is authoritative — but a supplied digest that DISAGREES with
-// the persisted one is stale by definition and fails closed naming both, so a
-// hand-carried value can never silently override the preset's own record.
 const INTEGRATION_INPUT_DIGEST_RE = /^[0-9a-f]{64}$/
 function resolveIntegrationInputDigest(params = {}) {
   const supplied = typeof params.supplied === 'string' ? params.supplied.trim() : ''
@@ -8352,7 +8573,8 @@ function resolveIntegrationInputDigest(params = {}) {
   if (supplied && persisted && supplied !== persisted) {
     throw new Error('integrationInputDigest mismatch: the caller supplied ' + supplied + ' but the journal persisted ' + persisted + ' from the last successful autoresearch_integration_preflight. Re-run autoresearch_integration_preflight and retry without the argument (finalize reads the persisted digest).')
   }
-  return supplied || persisted || ''
+  if (!persisted) throw new Error('missing verified integration input digest; run autoresearch_integration_preflight first')
+  return persisted
 }
 
 // ── contract-bound publish preparation (issue §2: ONE check path) ──────────
@@ -8496,7 +8718,7 @@ async function prepareContractBoundPublish(params = {}) {
   prepared.outputName = outputName
   const outputHash = await hashFile(fops, pathutil.resolveInside(runDirAbs, outputName))
   prepared.outputHash = outputHash
-  const acceptanceCurrent = core.acceptanceIsCurrent(acceptance, contractFile.contractDigest, outputHash)
+  const acceptanceCurrent = Boolean(outputHash) && core.acceptanceIsCurrent(acceptance, contractFile.contractDigest, outputHash)
   prepared.acceptanceSummary = {
     current: acceptanceCurrent,
     nodeRevision: Number.isInteger(acceptance?.nodeRevision) ? acceptance.nodeRevision : null,
@@ -8524,7 +8746,15 @@ async function prepareContractBoundPublish(params = {}) {
     ? finalizeState.nodes[contractFile.nodeId].runDir
     : ''
   const normalizedEntryRun = entryRunDir ? pathutil.normalize(absPath(baseDir, entryRunDir)) : ''
+  const stateEntry = finalizeState?.nodes?.[contractFile.nodeId]
+  prepared.nodeRevision = Number(stateEntry?.nodeRevision) || 1
+  if (acceptance && acceptance.nodeRevision !== prepared.nodeRevision) {
+    prepared.acceptanceSummary.current = false
+    pushViolation('acceptance-current', 'Acceptance receipt belongs to a superseded node revision. Record acceptance for the current run and revision.')
+  }
   const runCurrent = normalizedEntryRun === pathutil.normalize(runDirAbs)
+    && ['in_progress', 'done'].includes(stateEntry?.status)
+    && !projectstate.hasCausalHold(stateEntry)
   checks.push({
     id: 'run-current',
     ok: runCurrent,
@@ -8540,7 +8770,8 @@ async function prepareContractBoundPublish(params = {}) {
   // Plan §7.4: completion of a Linear-backed project is bound to the freshly
   // queried Linear Current Node Context digest. The live freshness check
   // happens at the completion projection (linear_project_node).
-  const linearBoundProject = util.isPlainObject(finalizeState?.project) && typeof finalizeState.project.linearProjectId === 'string' && finalizeState.project.linearProjectId.trim() !== ''
+  const linearBoundProject = finalizeState?.project?.completionAuthority === 'linear'
+  if (linearBoundProject && !finalizeState.project.linearProjectId?.trim()) pushViolation('linear-binding', 'The Linear project binding is incomplete.')
   prepared.linearBoundProject = linearBoundProject
   const persistedInputDigest = util.isPlainObject(finalizeState?.integration) && typeof finalizeState.integration.inputDigest === 'string' && INTEGRATION_INPUT_DIGEST_RE.test(finalizeState.integration.inputDigest)
     ? finalizeState.integration.inputDigest
@@ -8603,40 +8834,48 @@ async function prepareContractBoundPublish(params = {}) {
   }
   prepared.planRevision = Number.isInteger(planValidation.revision) ? planValidation.revision : (Number.isInteger(loadedPlan.plan?.revision) ? loadedPlan.plan.revision : null)
   checks.push({ id: 'plan-resolvable', ok: true, detail: 'approved plan revision ' + String(prepared.planRevision) + ' (digest ' + String(prepared.planDigest).slice(0, 12) + '…)' })
+  const checkedState = await projectstate.loadState(fops, baseDir, contractFile.projectId, loadedPlan.plan, loadedPlan.artifactRoot)
+  prepared.loadedState = checkedState
+  if (checkedState.health !== 'valid') {
+    pushViolation('plan-resolvable', 'Completion requires a valid project journal: ' + checkedState.health + '. ' + checkedState.errors.join(' '))
+    return finish()
+  }
+  if (!outputHash) pushViolation('acceptance-current', 'The accepted output is missing or unreadable: ' + outputName)
+  if (!currentBoundContract(loadedPlan.plan, contractFile, contractFile.nodeId)) {
+    pushViolation('stale-run', 'Run contract differs from the approved plan. Initialize and accept a run for the current contract.')
+  }
+  prepared.runId = typeof run?.issueId === 'string' && run.issueId ? run.issueId : pathutil.basename(runDirAbs)
+  if (!util.isPlainObject(run)) pushViolation('stale-run', 'The bound run has no readable run.json. Restore the current run before closing.')
   const isIntegrationNode = (loadedPlan.plan.integrationId ?? 'integration') === contractFile.nodeId
   prepared.isIntegrationNode = isIntegrationNode
   if (!isIntegrationNode) return finish()
-
-  // Preflight BEFORE any filesystem operation (plan WS4 item 2).
   const idError = core.projectIdError(contractFile.projectId)
-  if (idError) {
-    pushViolation('plan-resolvable', idError, {
-      fix: 'the projectId names the publish folder outputs/<projectId>; use the approved plan project id',
-    })
-  }
-  const runId = typeof run?.issueId === 'string' && run.issueId ? run.issueId : pathutil.basename(runDirAbs)
-  prepared.runId = runId
-  prepared.runRelDir = pathutil.relativePath(baseDir, runDirAbs)
-  const rawProject = util.isPlainObject(loadedPlan.plan.projectContract) ? loadedPlan.plan.projectContract : {}
-  const loadedState = await projectstate.loadState(fops, baseDir, contractFile.projectId, loadedPlan.plan, loadedPlan.artifactRoot)
-  prepared.loadedState = loadedState
+  if (idError) pushViolation('plan-resolvable', idError)
+  const rawProject = loadedPlan.plan.projectContract
+  const loadedState = checkedState
   // Plan §8.1: the digest the caller supplies (if any) must agree with the
   // digest the last successful preflight persisted. Checked HERE, before any
   // destination mutation, so a rejected finalize cannot publish first and then
   // fail. The execution half reuses the resolved value for the LKG record.
-  if (mode === 'finalize') {
-    try {
-      prepared.integrationInputDigest = resolveIntegrationInputDigest({
-        supplied: typeof params.integrationInputDigest === 'string' ? params.integrationInputDigest.trim() : '',
-        persisted: persistedInputDigest,
-      })
-    } catch (error) {
-      pushViolation('integration-digest', error instanceof Error ? error.message : String(error), {
-        fix: 'omit integrationInputDigest (finalize reads the digest persisted by autoresearch_integration_preflight), or re-run the preflight and pass its returned digest',
-      })
+  try {
+    prepared.integrationInputDigest = resolveIntegrationInputDigest({
+      supplied: typeof params.integrationInputDigest === 'string' ? params.integrationInputDigest.trim() : '',
+      persisted: persistedInputDigest,
+    })
+    // A replay still checks the run, contract, acceptance and completion identity.
+    // Its release already committed, so mutable staging files are irrelevant.
+    const entry = checkedState.state.nodes[contractFile.nodeId]
+    if (mode === 'finalize' && entry?.status === 'done') return finish()
+    const verified = await readIntegrationInputs(fops, baseDir, loadedPlan.plan, checkedState.state, params)
+    if (verified.digest !== prepared.integrationInputDigest) {
+      throw new Error('Verified integration inputs differ from the successful preflight. ' + verified.problems.join(' '))
     }
-  } else {
-    prepared.integrationInputDigest = persistedInputDigest || ''
+    prepared.integrationEvidenceFence = verified.fence
+    if (mode === 'finalize' && linearBoundProject && entry?.completionId) return finish()
+  } catch (error) {
+    pushViolation('integration-digest', error.message, {
+      fix: 'Run autoresearch_integration_preflight after every upstream node is accepted and completed, resolve any blockers, then retry.',
+    })
   }
   const nodeRunDirs = [{ nodeId: contractFile.nodeId, runDirAbs: pathutil.normalize(runDirAbs) }]
   for (const node of loadedPlan.plan.nodes ?? []) {
@@ -8698,7 +8937,7 @@ async function prepareContractBoundPublish(params = {}) {
   })
   // The SAME read-only destination preflight the publisher runs, exposed so
   // occupancy/collision problems are reported before a publish is attempted.
-  const destination = await preflightPublishDestination(fops, baseDir, outputRoot, contractFile.projectId, computed, { runId })
+  const destination = await preflightPublishDestination(fops, baseDir, outputRoot, contractFile.projectId, computed, { runId: prepared.runId })
   warnings.push(...destination.warnings)
   violations.push(...destination.violations)
   checks.push({
@@ -8714,93 +8953,272 @@ async function prepareContractBoundPublish(params = {}) {
 // ── finalize_run override: contract acceptance gate + output policy ────────
 
 const _finalizeRun = lifecycle.finalizeRun
+const activeCompletions = new Set()
+
+function releaseCompletedHolds(state, nodeId) {
+  const { linearProjectId } = state.project ?? {}
+  const updatedAt = state.nodes[nodeId].updatedAt
+  for (const [otherId, entry] of Object.entries(state.nodes)) {
+    if (otherId === nodeId || !entry.causalHolds?.some((hold) => hold.blockedBy?.includes(nodeId))) continue
+    entry.causalHolds = entry.causalHolds.map((hold) => ({ ...hold, blockedBy: hold.blockedBy.filter((id) => id !== nodeId) })).filter((hold) => hold.blockedBy.length > 0)
+    entry.updatedAt = updatedAt
+    if (linearProjectId) {
+      entry.projectionStatus = 'pending'
+      entry.linearProjection = { projectId: linearProjectId, nodeId: otherId, status: entry.status, blockedBy: entry.causalHolds.flatMap((hold) => hold.blockedBy), reason: entry.causalHolds.map((hold) => hold.reason).filter(Boolean).join('; '), updatedAt }
+    }
+  }
+}
+
+// An accepted journal pointer is necessary in both modes. Only a fresh Linear
+// read can authorize use of that pointer in Linear mode.
+function isCompleted(state, nodeId, confirmed) {
+  return state?.nodes?.[nodeId]?.status === 'done'
+    && !projectstate.hasCausalHold(state.nodes[nodeId])
+    && (state.project?.completionAuthority === 'local' || (state.project?.completionAuthority === 'linear' && confirmed.has(nodeId)))
+}
+
+async function confirmedCompletions(state, { linear, exec, baseDir, projectId }, ids) {
+  const confirmed = new Set()
+  const errors = Object.create(null)
+  if (state?.project?.completionAuthority !== 'linear') return { ids: confirmed, errors }
+  for (const nodeId of ids) {
+    const entry = state.nodes?.[nodeId]
+    if (entry?.status !== 'done') continue
+    try {
+      if (!state.project.linearProjectId || !entry.issueId || !entry.completionId
+        || entry.projectionStatus !== 'confirmed' || !entry.projectionContextDigest) {
+        throw new Error('Missing confirmed receipt for the current Linear completion.')
+      }
+      await assertConfirmedCompletion(linear, {
+        exec, baseDir, projectId, nodeId, issueId: entry.issueId,
+        linearProjectId: state.project.linearProjectId, reconcileRecoveryCache: false,
+      }, entry)
+      confirmed.add(nodeId)
+    } catch (error) {
+      errors[nodeId] = error.message
+    }
+  }
+  return { ids: confirmed, errors }
+}
+
+async function preflightClaim(fops, baseDir, args, linear, exec) {
+  const { projectId, nodeId } = args
+  const root = await config.resolveArtifactRoot(fops, baseDir, { artifactRoot: args.config?.artifactRoot })
+  const plan = await projectstate.loadPlan(fops, baseDir, projectId, root.relativeRoot)
+  if (!plan.ok) throw new Error(plan.error)
+  const loaded = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)
+  const state = loaded.state
+  const entry = state?.nodes?.[nodeId]
+  const node = plan.plan.nodes.find(({ id }) => id === nodeId)
+  if (loaded.health !== 'valid' || !entry || !node) throw new Error('Claim requires a valid approved project journal and node. ' + loaded.errors.join(' '))
+  if (entry.completionId || entry.status === 'done' || entry.status === 'blocked' || projectstate.hasCausalHold(entry)) {
+    throw new Error('Cannot claim or retry this node. Resolve any hold, resume pending completion, or reopen through triage.')
+  }
+  const authority = state.project.completionAuthority
+  if (args.sourceType && args.sourceType !== authority) throw new Error('Run source must match the project completion authority: ' + authority)
+  const issueId = entry.issueId || (typeof args.issueId === 'string' ? args.issueId.trim() : '')
+  if (authority === 'linear') {
+    const linearProjectId = state.project.linearProjectId
+    if (!linearProjectId || !issueId || (args.issueId && args.issueId !== issueId)) throw new Error('Claim requires the current Linear project and exact issue binding.')
+    const live = await readCompletionContext(linear, { exec, baseDir, projectId, nodeId, issueId, linearProjectId })
+    if (live.digest !== args.contextDigest) throw new Error('Claim requires the fresh Linear context digest.')
+    if (live.issue.stateType === 'completed') throw new Error('The Linear issue already reports completion. Reconcile or reopen it before claiming.')
+  }
+  const dependencies = nodeId === plan.plan.integrationId
+    ? plan.plan.nodes.map(({ id }) => id).filter((id) => id !== nodeId)
+    : node.dependsOn
+  const completion = await confirmedCompletions(state, { exec, baseDir, projectId, linear }, dependencies)
+  for (const id of dependencies) {
+    if (!isCompleted(state, id, completion.ids)) throw new Error('Prerequisite ' + id + ': ' + (completion.errors[id] || 'requires current completion without causal holds.'))
+  }
+  return { authority, issueId, fence: {
+    authority, artifactRoot: plan.artifactRoot, planDigest: core.validatePlan(plan.plan).digest, projectDigest: core.digestOf(state.project),
+    nodeDigests: [nodeId, ...dependencies].map((id) => [id, core.digestOf(state.nodes[id])]),
+  } }
+}
+
+async function assertConfirmedCompletion(linear, input, entry) {
+  const live = await readCompletionContext(linear, input, { allowNewComments: true })
+  if (live.issue.stateType !== 'completed' || live.context.status !== 'done' || live.digest !== entry.projectionContextDigest) {
+    throw new Error('Linear no longer confirms Done for the current accepted completion.')
+  }
+  return live
+}
+
+async function readCompletionContext(linear, input, { allowNewComments = false } = {}) {
+  if (!linear) throw new Error('Linear synchronization requires the mounted autoresearchLinear service.')
+  const live = await linear.readNodeContext(input)
+  if (!live?.ok || live.issue?.id !== input.issueId || live.issue.projectId !== input.linearProjectId || !live.context || live.nodeIdMismatch || live.context.nodeId !== input.nodeId) {
+    throw new Error('Cannot confirm the current Linear context for this issue and node.')
+  }
+  if (!allowNewComments && live.freshness?.newHumanComments > 0) throw new Error('New human comments arrived. Reduce them into Current Node Context and retry with its fresh digest.')
+  return { ...live, digest: core.contextBlockDigest(live.context) }
+}
+
+function assertCompletionFence(state, prepared) {
+  const { contractFile, runRelDir, nodeRevision, integrationInputDigest } = prepared
+  const entry = state?.nodes?.[contractFile.nodeId]
+  if (!entry || entry.runDir !== runRelDir || (Number(entry.nodeRevision) || 1) !== nodeRevision
+    || !['in_progress', 'done'].includes(entry.status) || projectstate.hasCausalHold(entry)
+    || entry.leaseId !== prepared.loadedState.state.nodes[contractFile.nodeId].leaseId
+    || state.project?.completionAuthority !== prepared.loadedState.state.project?.completionAuthority
+    || state.project?.linearProjectId !== prepared.loadedState.state.project?.linearProjectId
+    || entry.issueId !== prepared.loadedState.state.nodes[contractFile.nodeId].issueId
+    || (prepared.isIntegrationNode && state.integration?.inputDigest !== integrationInputDigest)) {
+    throw new Error('COMPLETION_STALE: the active run, revision, lease, issue binding or integration inputs changed. Re-run preflight for the current run.')
+  }
+  return entry
+}
+
 lifecycle.finalizeRun = async function (fops, params) {
   const baseDir = pathutil.resolve(params.baseDir ?? '.')
   const runDir = pathutil.resolve(params.runDir)
-  // ONE read-only preparation — the exact code path the publish preflight tool
-  // reports. Every contract-bound check runs there; the execution half below
-  // performs only the writes those checks authorized. A failure throws ALL
-  // violation messages, not just the first rule discovered.
-  const prepared = await prepareContractBoundPublish({
-    fops,
-    baseDir,
-    runDir,
-    contextDigest: params.contextDigest,
-    // Plan §8.1: the shared preparation checks the supplied digest against the
-    // persisted one BEFORE any publish; forwarding it is required for that
-    // check to see the caller's value.
-    integrationInputDigest: params.integrationInputDigest,
-    mode: 'finalize',
-  })
-  if (!prepared.ok) throw new Error(prepared.violations.map((violation) => violation.message).join('; '))
-  const contractFile = prepared.contractFile
-  const acceptance = prepared.acceptance
-  const outputHash = prepared.outputHash
-  const linearBoundProject = prepared.linearBoundProject
-  const contextDigest = linearBoundProject ? params.contextDigest : null
-  let journalSync = null
-  let projectPublish = null
-  let deliverables = []
-  if (prepared.bound) {
-    if (!prepared.isIntegrationNode) {
-      journalSync = await syncJournalNode(fops, baseDir, contractFile, runDir, acceptance, outputHash, contextDigest)
-      projectPublish = { ok: true, skipped: true, reason: 'non-integration node: the project-level publish happens when the integration node finalizes' }
-    } else if (prepared.publishPlan === 'skipped-empty') {
-      projectPublish = { ok: true, skipped: true, reason: 'explicit empty deliverables and no diagnostic mappings: nothing exposed', outputRoot: null }
-      // Nothing was published; the node still finalizes its journal entry.
-      journalSync = await syncJournalNode(fops, baseDir, contractFile, runDir, acceptance, outputHash, contextDigest)
-    } else {
-      projectPublish = await publishProjectDeliverables(fops, baseDir, prepared.outputRoot, contractFile.projectId, prepared.computed, {
-        runId: prepared.runId,
-        runRelDir: prepared.runRelDir,
-        planRevision: prepared.planRevision,
-        artifactFormat: contractFile.artifactFormat,
-        rebuildable: prepared.rebuildable,
-        integrationRunRel: prepared.runRelDir,
+  const contract = await loadRunContract(fops, runDir)
+  if (!contract) {
+    if (params.expectedProjectId || await fops.exists(pathutil.join(runDir, 'node-contract.json'))) {
+      throw new Error('Completion requires the current approved run contract.')
+    }
+    const run = await fops.readJson(pathutil.join(runDir, 'run.json'))
+    if (run?.projectId || run?.nodeId) throw new Error('Bound run contract is missing. Restore node-contract.json before finalizing.')
+    const deliverables = await publishFinalDeliverables(fops, baseDir, runDir, run, null)
+    return { ...await _finalizeRun(fops, params), deliverables, contract: { bound: false, gate: 'unbound' }, journalSync: null, projectPublish: null }
+  }
+  const projectId = contract.projectId
+  const nodeId = contract.nodeId
+  if ((params.expectedProjectId && params.expectedProjectId !== projectId)
+    || (params.expectedNodeId && params.expectedNodeId !== nodeId)) throw new Error('The run contract belongs to another project or node.')
+  const key = JSON.stringify([baseDir, projectId])
+  if (!params.closeGuard && activeCompletions.has(key)) throw new Error('COMPLETION_BUSY: a completion is in progress for this project. Retry when it settles.')
+  if (!params.closeGuard) activeCompletions.add(key)
+  try {
+    const prepared = await prepareContractBoundPublish({ ...params, fops, baseDir, runDir, mode: 'finalize' })
+    if (!prepared.ok) throw new Error(prepared.violations.map((violation) => violation.message).join('; '))
+    const { loadedPlan, loadedState, acceptance, outputHash } = prepared
+    const completion = await deriveNodeCompletionFields(baseDir, runDir, acceptance, outputHash)
+    const originalEntry = assertCompletionFence(loadedState.state, prepared)
+    const completionId = core.sha256Text(core.stableStringify({
+      projectId, nodeId, nodeRevision: prepared.nodeRevision, runDir: prepared.runRelDir,
+      planDigest: prepared.planDigest, contractDigest: contract.contractDigest, acceptanceHash: acceptance.receiptHash,
+      inputDigest: prepared.integrationInputDigest ?? null,
+      ...(prepared.linearBoundProject ? { authority: 'linear', linearProjectId: loadedState.state.project.linearProjectId, issueId: originalEntry.issueId } : {}),
+    }))
+    if (prepared.linearBoundProject && !params.closeGuard) {
+      throw new Error('A Linear-bound project must use autoresearch_close_node to complete its run.')
+    }
+    const existing = originalEntry.completionId === completionId
+    if (originalEntry.completionId && !existing) {
+      throw new Error('This run already has a different completion intent. Restore its accepted evidence before retrying.')
+    }
+    if (originalEntry.status === 'done' && !existing) {
+      throw new Error('The node already completed with different accepted evidence. Reopen it before completing again.')
+    }
+    if (prepared.linearBoundProject && !existing) {
+      if (!originalEntry.issueId) throw new Error('The active node has no persisted Linear issue binding.')
+      const live = await readCompletionContext(params.linear, { exec: params.exec, baseDir, projectId, nodeId, issueId: originalEntry.issueId, linearProjectId: loadedState.state.project.linearProjectId })
+      if (live.digest !== params.contextDigest) throw new Error('Linear context changed. Read it again and pass the fresh digest before completing.')
+    }
+    let journalSync
+    const commit = async (manifestDigest = null) => {
+      const freshPlan = await projectstate.loadPlan(fops, baseDir, projectId, loadedPlan.artifactRoot)
+      if (!freshPlan.ok || !currentBoundContract(freshPlan.plan, contract, nodeId)
+        || freshPlan.plan.revision !== loadedPlan.plan.revision || core.validatePlan(freshPlan.plan).digest !== prepared.planDigest) throw new Error('COMPLETION_STALE: approved plan changed during completion.')
+      const latestAcceptance = await loadAcceptance(fops, runDir)
+      const latestOutputHash = await hashFile(fops, pathutil.resolveInside(runDir, prepared.outputName))
+      if (!latestOutputHash || latestAcceptance?.receiptHash !== acceptance.receiptHash || !core.acceptanceIsCurrent(latestAcceptance, contract.contractDigest, latestOutputHash)
+        || latestAcceptance.nodeRevision !== prepared.nodeRevision) throw new Error('COMPLETION_STALE: accepted evidence changed during completion.')
+      if (prepared.isIntegrationNode) {
+        const fresh = await projectstate.loadState(fops, baseDir, projectId, freshPlan.plan, loadedPlan.artifactRoot)
+        const verified = await readIntegrationInputs(fops, baseDir, freshPlan.plan, fresh.state, params)
+        if (verified.digest !== prepared.integrationInputDigest || verified.fence !== prepared.integrationEvidenceFence) {
+          throw new Error('COMPLETION_STALE: verified integration inputs changed during publication.')
+        }
+      }
+      if (prepared.linearBoundProject) {
+        const live = await readCompletionContext(params.linear, { exec: params.exec, baseDir, projectId, nodeId, issueId: originalEntry.issueId, linearProjectId: loadedState.state.project.linearProjectId })
+        if (live.digest !== params.contextDigest) throw new Error('Linear context changed while completing the node.')
+      }
+      const written = await projectstate.mutateState(fops, baseDir, projectId, freshPlan.plan, (state) => {
+        const entry = assertCompletionFence(state, prepared)
+        if (prepared.isIntegrationNode && integrationEvidenceFence(freshPlan.plan, state) !== prepared.integrationEvidenceFence) {
+          throw new Error('COMPLETION_STALE: integration journal evidence changed during completion.')
+        }
+        if (entry.status !== originalEntry.status || entry.completionId !== originalEntry.completionId) {
+          throw new Error('COMPLETION_STALE: another operation changed this node during completion.')
+        }
+        if (manifestDigest && !prepared.linearBoundProject) {
+          state.integration.lastKnownGood = {
+            manifestDigest, inputDigest: prepared.integrationInputDigest, runId: prepared.runId,
+            publishedAt: new Date().toISOString(),
+          }
+        }
+        if (prepared.linearBoundProject) {
+          // Durable intent and installed bytes are prerequisites, never completion.
+          Object.assign(entry, { completionId, receipts: completion.receipts, contextDigest: params.contextDigest,
+            projectionStatus: 'pending', updatedAt: new Date().toISOString() })
+          if (manifestDigest) entry.completionManifestDigest = manifestDigest
+          delete entry.linearProjection
+        } else {
+          Object.assign(entry, completion, { completionId, updatedAt: new Date().toISOString() })
+          delete entry.projectionStatus
+          delete entry.linearProjection
+          releaseCompletedHolds(state, nodeId)
+        }
+      }, loadedPlan.artifactRoot, { requireVersion: true })
+      journalSync = { ok: true, path: pathutil.relativePath(baseDir, written.path), nodeId, ...written.state.nodes[nodeId] }
+    }
+    const readCommittedManifestDigest = async ({ candidateManifestDigest, runId }) => {
+      const current = await projectstate.loadState(fops, baseDir, projectId, loadedPlan.plan, loadedPlan.artifactRoot)
+      if (current.health !== 'valid') throw new Error('Cannot recover publication without a valid project journal.')
+      const entry = current.state.nodes[nodeId]
+      const good = current.state.integration?.lastKnownGood
+      if (entry?.completionId && entry.completionManifestDigest === candidateManifestDigest) return candidateManifestDigest
+      return good?.runId === runId && good.manifestDigest === candidateManifestDigest ? candidateManifestDigest : null
+    }
+    let projectPublish = { ok: true, skipped: true, reason: 'No project exposure requested by this completion.' }
+    if (existing) {
+      journalSync = { ok: true, path: pathutil.relativePath(baseDir, loadedState.path), nodeId, ...originalEntry }
+      projectPublish.reason = 'This publication was already prepared for the same completion.'
+      const manifestDigest = originalEntry.completionManifestDigest ?? loadedState.state.integration?.lastKnownGood?.manifestDigest
+      if (prepared.isIntegrationNode && manifestDigest) {
+        projectPublish = await publishProjectDeliverables(fops, baseDir, prepared.outputRoot, projectId, { ok: true }, {
+          runId: prepared.runId, recoverOnly: true, readCommittedManifestDigest,
+        })
+        if (!projectPublish.ok) throw new Error(projectPublish.errors.join('; '))
+      }
+    } else if (prepared.isIntegrationNode && prepared.publishPlan !== 'skipped-empty') {
+      projectPublish = await publishProjectDeliverables(fops, baseDir, prepared.outputRoot, projectId, prepared.computed, {
+        runId: prepared.runId, runRelDir: prepared.runRelDir, planRevision: prepared.planRevision,
+        artifactFormat: contract.artifactFormat, rebuildable: prepared.rebuildable, integrationRunRel: prepared.runRelDir,
+        beforeCommit: async (manifestPath) => commit(await hashFileOrThrow(fops, manifestPath, 'published project manifest')),
+        readCommittedManifestDigest,
       })
       if (!projectPublish.ok) throw new Error(projectPublish.errors.join('; '))
-      // Plan §8.4: record the last-known-good integration for feedback
-      // authority gating (operational digests only; the published output
-      // itself stays in place — transactional publish, MANIFEST last,
-      // previous content preserved until a replacement commits).
-      const manifestText = await fops.readText(absPath(baseDir, pathutil.join(prepared.outputRoot, contractFile.projectId, 'MANIFEST.json')))
-      if (typeof manifestText === 'string' && manifestText) {
-        // Plan §8.1: the shared preparation already checked the supplied digest
-        // against the persisted one BEFORE this publish; reuse its resolved
-        // value for the last-known-good record (no second comparison here).
-        const rawInputDigest = prepared.integrationInputDigest || ''
-        projectPublish.lastKnownGood = await recordLastKnownGood(fops, baseDir, prepared.loadedPlan, {
-          manifestDigest: core.sha256Text(manifestText),
-          inputDigest: rawInputDigest || null,
-          runId: prepared.runId,
-        })
-        // Journal sync AFTER a successful publish + LKG: a failed publish
-        // must never leave the integration node marked done (plan §8.4).
-        journalSync = await syncJournalNode(fops, baseDir, contractFile, runDir, acceptance, outputHash, contextDigest)
-      } else {
-        journalSync = await syncJournalNode(fops, baseDir, contractFile, runDir, acceptance, outputHash, contextDigest)
+      if (!journalSync) {
+        const refreshed = await projectstate.loadState(fops, baseDir, projectId, loadedPlan.plan, loadedPlan.artifactRoot)
+        const persisted = assertCompletionFence(refreshed.state, prepared)
+        if (persisted.completionId !== completionId) throw new Error('Recovered publication has no matching completion intent.')
+        journalSync = { ok: true, path: pathutil.relativePath(baseDir, refreshed.path), nodeId, ...persisted }
       }
+    } else {
+      await commit()
     }
-  } else {
-    // Legacy unbound run: today's outputs/<issueId>/ behavior, byte-for-byte.
-    const run = await fops.readJson(pathutil.resolveInside(runDir, 'run.json'))
-    deliverables = await publishFinalDeliverables(fops, baseDir, runDir, run, contractFile)
-  }
-  const result = await _finalizeRun(fops, params)
-  return {
-    ...result,
-    deliverables,
-    contract: contractFile ? { bound: true, gate: 'passed', contractDigest: contractFile.contractDigest, artifactFormat: contractFile.artifactFormat } : { bound: false, gate: 'unbound' },
-    journalSync,
-    projectPublish,
+    const result = prepared.linearBoundProject
+      ? { status: journalSync.status === 'done' ? 'complete' : 'in_progress' }
+      : await _finalizeRun(fops, { ...params, finalCommentPosted: false })
+    return {
+      ...result, postingIntent: null, deliverables: [],
+      contract: { bound: true, gate: 'passed', contractDigest: contract.contractDigest, artifactFormat: contract.artifactFormat },
+      journalSync, projectPublish, completionId,
+      linear: prepared.linearBoundProject ? { status: journalSync.projectionStatus } : 'not-bound',
+    }
+  } finally {
+    if (!params.closeGuard) activeCompletions.delete(key)
   }
 }
 
 // ── spec-block drift enrichment (plan §4.5) ────────────────────────────────
 
-// Enrich a reconciliation row with generated-spec-block drift and the
-// deterministic legacy Linear-state fallback source. Pure read-only logic on
-// top of the installed reconciliation; never rewrites plan or state.
+// Read-only reconciliation of generated specification and run evidence.
 async function enrichReconciliationRow(fops, baseDir, plan, state, stateEntry, issue, row, planPath = '') {
   const drift = [...(row.drift ?? [])]
   const contract = core.nodeContract(plan, row.id)
@@ -8818,16 +9236,6 @@ async function enrichReconciliationRow(fops, baseDir, plan, state, stateEntry, i
   if (issue && spec !== null && spec.contractDigest !== contract.digest) drift.push('spec-block-modified')
   if (issue && spec !== null && spec.planRevision !== contract.planRevision) drift.push('spec-block-stale-revision')
   if (issue && spec !== null && spec.planDigest && spec.planDigest !== planDigest) drift.push('spec-block-stale-plan-digest')
-
-  const run = stateEntry && typeof stateEntry.runDir === 'string' && stateEntry.runDir
-    ? await fops.readJson(pathutil.resolve(baseDir, pathutil.resolveInside(baseDir, stateEntry.runDir), 'run.json'))
-    : undefined
-  if (util.isPlainObject(run) && run.linear && run.linear.state === '') {
-    const fallback = core.linearStateFallback(run, {
-      nodeStateReceipt: (typeof stateEntry?.linearState === 'string' && stateEntry.linearState) ? stateEntry.linearState : '',
-    })
-    row.linearStateFallback = fallback
-  }
 
   // Open revision requests for this node (state journal, never rewritten).
   const projectDir = planPath ? pathutil.dirname(planPath) : projectstate.projectDir(baseDir, plan.projectId)
@@ -8989,7 +9397,7 @@ async function buildRoleTaskBase(fops, baseDir, runDirInput, opts = {}) {
         parts.push('Overall: ' + acceptance.overall + ' · Receipt hash: ' + acceptance.receiptHash + ' · Issued: ' + acceptance.issuedAt)
       }
       if (!opts.omitUpstreamContext) {
-        const upstreamContext = await buildUpstreamContext(fops, baseDir, runDir, contractFile)
+        const upstreamContext = await buildUpstreamContext(fops, baseDir, runDir, contractFile, opts.live)
         if (upstreamContext) {
           parts.push('')
           parts.push(upstreamContext.text)
@@ -9042,13 +9450,15 @@ function renderPriorOutputTaskInputs(inputs) {
   return lines.join('\n')
 }
 
-async function resolveCurrentDependencyInputs(fops, baseDir, plan, state, contractFile) {
+async function resolveCurrentDependencyInputs(fops, baseDir, plan, state, contractFile, live) {
   const inputs = []
   const contract = util.isPlainObject(contractFile?.contract) ? contractFile.contract : null
-  for (const dep of Array.isArray(contract?.dependsOn) ? contract.dependsOn : []) {
+  const dependencies = contract?.dependsOn ?? []
+  const completion = await confirmedCompletions(state, { ...live, baseDir, projectId: plan.projectId }, dependencies)
+  for (const dep of dependencies) {
     const entry = util.isPlainObject(state?.nodes?.[dep]) ? state.nodes[dep] : null
-    if (!entry || entry.status !== 'done' || (Array.isArray(entry.causalHolds) && entry.causalHolds.length > 0)) {
-      throw new Error('upstream input unavailable: node ' + dep + ' is not currently done without causal holds.')
+    if (!isCompleted(state, dep, completion.ids)) {
+      throw new Error('upstream input unavailable: ' + dep + ': ' + (completion.errors[dep] || 'requires current completion without causal holds.'))
     }
     if (typeof entry.runDir !== 'string' || !entry.runDir) {
       throw new Error('upstream input unavailable: node ' + dep + ' has no current run directory.')
@@ -9098,18 +9508,20 @@ async function resolveCurrentDependencyInputs(fops, baseDir, plan, state, contra
   return inputs
 }
 
-async function buildUpstreamContext(fops, baseDir, runDir, contractFile) {
+async function buildUpstreamContext(fops, baseDir, runDir, contractFile, live) {
   if (!contractFile?.projectId || !contractFile?.nodeId) return null
   const plan = await projectstate.loadPlan(fops, baseDir, contractFile.projectId, contractFile.artifactRoot)
   if (!plan.ok || !core.isCanonicalPlanShape(plan.plan) || !currentBoundContract(plan.plan, contractFile, contractFile.nodeId)) return null
   const stateLoaded = await projectstate.loadState(fops, baseDir, contractFile.projectId, plan.plan, plan.artifactRoot)
   const run = await fops.readJson(pathutil.resolveInside(runDir, 'run.json'))
   const records = {}
-  const ancestors = core.upstreamAncestorDistances(plan.plan, contractFile.nodeId)
-  for (const nodeId of Object.keys(ancestors)) {
+  const ancestors = Object.keys(core.upstreamAncestorDistances(plan.plan, contractFile.nodeId))
+  const completion = await confirmedCompletions(stateLoaded.state, { ...live, baseDir, projectId: contractFile.projectId }, ancestors)
+  for (const nodeId of ancestors) {
     const entry = stateLoaded.state?.nodes?.[nodeId] ?? {}
-    const record = { status: entry.status ?? 'unknown' }
-    if (typeof entry.runDir === 'string' && entry.runDir) {
+    const done = isCompleted(stateLoaded.state, nodeId, completion.ids)
+    const record = { status: done ? 'done' : entry.status === 'done' ? 'unconfirmed' : entry.status ?? 'unknown' }
+    if (done && typeof entry.runDir === 'string' && entry.runDir) {
       const upstreamRun = absPath(baseDir, entry.runDir)
       const upstreamContract = await loadRunContract(fops, upstreamRun)
       const acceptance = await loadAcceptance(fops, upstreamRun)
@@ -9236,7 +9648,7 @@ async function verifyAttributionEvidence(fops, baseDir, plan, state, consumerNod
   }
 }
 
-async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
+async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue, live) {
   const projectId = util.requiredString(args.projectId, 'projectId')
   const consumerNodeId = util.requiredString(args.nodeId, 'nodeId')
   const root = await config.resolveArtifactRoot(fops, baseDir, { artifactRoot: args.artifactRoot })
@@ -9254,7 +9666,15 @@ async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
   if (!Number.isInteger(Number(args.pass)) || Number(args.pass) < 0) throw new Error('pass must be a zero-based non-negative integer when attributions are supplied.')
   const pass = Number(args.pass)
   const consumerEntry = state.nodes?.[consumerNodeId]
-  if (consumerEntry?.status !== 'done') return { decision: 'abstain', reason: 'consumer node is not currently accepted in the state journal.' }
+  if (stateLoaded.health !== 'valid') throw new Error('Backtracking requires the current valid project journal.')
+  const requestFiles = await readBacktrackingRequests(fops, baseDir, projectId, plan.artifactRoot)
+  const ids = [...new Set([consumerNodeId, ...candidates.map((item) => item?.attribution?.upstreamNodeId),
+    ...requestFiles.requests.map((item) => item?.upstreamAttribution?.upstreamNodeId)].filter((id) => typeof id === 'string' && Object.hasOwn(state.nodes, id)))]
+  const confirmation = await confirmedCompletions(state, { ...live, baseDir, projectId }, ids)
+  if (!isCompleted(state, consumerNodeId, confirmation.ids)) return { decision: 'abstain', reason: 'consumer node has no current confirmed completion.' }
+  const assertFresh = (fresh) => {
+    if (ids.some((id) => core.digestOf(state.nodes[id]) !== core.digestOf(fresh.nodes[id]))) throw new Error('The attribution inputs changed. Re-read the current accepted nodes.')
+  }
   const consumerRunDir = consumerEntry.runDir
   const consumerRun = typeof consumerRunDir === 'string' && consumerRunDir
     ? await fops.readJson(pathutil.resolveInside(absPath(baseDir, consumerRunDir), 'run.json'))
@@ -9263,15 +9683,18 @@ async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
     return { decision: 'abstain', reason: 'pass is not the current accepted consumer run pass.' }
   }
   const consumerContract = await loadRunContract(fops, absPath(baseDir, consumerRunDir))
-  const context = consumerContract ? await buildUpstreamContext(fops, baseDir, absPath(baseDir, consumerRunDir), consumerContract) : null
+  const context = consumerContract ? await buildUpstreamContext(fops, baseDir, absPath(baseDir, consumerRunDir), consumerContract, live) : null
   const verified = []
   for (const candidate of candidates) {
-    verified.push(await verifyAttributionEvidence(fops, baseDir, plan.plan, state, consumerNodeId, candidate, backtrackingConfig, context?.contextDigest ?? ''))
+    if (!isCompleted(state, candidate?.attribution?.upstreamNodeId, confirmation.ids)) {
+      verified.push({ valid: false, errors: ['Upstream attribution requires current confirmed completion.'] })
+    } else {
+      verified.push(await verifyAttributionEvidence(fops, baseDir, plan.plan, state, consumerNodeId, candidate, backtrackingConfig, context?.contextDigest ?? ''))
+    }
   }
-  const requestFiles = await readBacktrackingRequests(fops, baseDir, projectId, plan.artifactRoot)
   const budget = core.backtrackingBudgetSummary(requestFiles.requests, backtrackingConfig)
   const openKeys = requestFiles.requests
-    .filter((request) => core.validUpstreamAttributionRequest(request) && state.nodes?.[request.upstreamAttribution.upstreamNodeId]?.status !== 'done')
+    .filter((request) => core.validUpstreamAttributionRequest(request) && !isCompleted(state, request.upstreamAttribution.upstreamNodeId, confirmation.ids))
     .map((request) => request.upstreamAttribution.key + '::' + request.upstreamAttribution.contextDigest)
   const epoch = Number(args.epoch) || Number(state.integration?.epoch) || 1
   const decision = core.decideUpstreamReopen({
@@ -9288,16 +9711,18 @@ async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
   const key = winning?.key ?? ''
   if (decision.decision !== 'reopen') {
     if (decision.decision !== 'escalate-budget') {
-      recordBacktrackingObservation(state, {
+      const observation = {
         decision: decision.decision,
         key,
         contextDigest: context?.contextDigest ?? '',
         consumerNodeId,
         verified: verified.map((entry) => ({ source: entry.source, judge: entry.judge, valid: entry.valid, errors: entry.errors })),
         corruptRequestFiles: requestFiles.corruptFiles,
-      }, backtrackingConfig)
-      state.updatedAt = new Date().toISOString()
-      await fops.writeJson(stateLoaded.path, state)
+      }
+      await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (fresh) => {
+        assertFresh(fresh)
+        recordBacktrackingObservation(fresh, observation, backtrackingConfig)
+      }, plan.artifactRoot)
     }
     return { ...decision, verified, contextDigest: context?.contextDigest ?? '', budget, corruptRequestFiles: requestFiles.corruptFiles, observed: decision.decision !== 'escalate-budget' }
   }
@@ -9313,6 +9738,7 @@ async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
     epoch,
     override: false,
   }
+  assertFresh((await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)).state)
   const repaired = await requestRevision(fops, baseDir, {
     projectId,
     nodeId: consumerNodeId,
@@ -9348,97 +9774,75 @@ async function evaluateUpstreamBacktracking(fops, baseDir, args, configValue) {
 
 // ── PLUGIN OBJECT ──────────────────────────────────────────────────────────
 
-// Provider selection follows the host `ctx.web` seam, whose API changed across
-// DSH lines: 0.2.0 exposed `searchProviderId`/`fetchProviderId` instance fields;
-// 0.2.1 removed them and moved selection into schemastery volatile config
-// (`searchProvider`/`fetchProvider`, read through a private config field).
-// Read whichever public-ish shape is present and report honestly when NEITHER is
-// readable on a future line: the seam still resolves its own selection at call
-// time, so a false WEB_PROVIDER_AMBIGUOUS blocker would stop work on a correctly
-// configured deployment. Unreadable + multiple providers is an explicit
-// `unverifiable` warning, never silently guessed in either direction.
-// `readConfiguredProviderId` is the one place that knows the shapes.
-function readConfiguredProviderId(web, kind) {
-  // 0.2.1: WebRuntimeConfig.<kind>Provider is a schemastery volatile read by
-  // the seam; a configured empty string is preserved (the seam treats any
-  // non-undefined value as a selection and throws WEB_PROVIDER_CONFIGURED_MISSING
-  // for it, like `DSH_WEB_SEARCH_PROVIDER=`).
-  try {
-    const configured = web?.config?.[kind + 'Provider']
-    if (configured !== undefined && configured !== null && typeof configured.get === 'function') {
-      const value = configured.get()
-      return { readable: true, value: typeof value === 'string' ? value : null }
-    }
-  } catch { /* fall through to the legacy shape */ }
-  // 0.2.0: the seam's own runtime fields.
-  try {
-    const legacy = web?.[kind + 'ProviderId']
-    if (typeof legacy === 'string') return { readable: true, value: legacy }
-  } catch { /* unreadable */ }
-  return { readable: false, value: null }
-}
+// Web readiness is consumed through the host seam's public API only:
+// `listProviders()` names what is registered; `searchReady()`/`fetchReady()`
+// say whether the provider each path would select can authenticate. The seam
+// owns selection, credentials and routing, so this module must not re-derive
+// any of them from private fields. Its documented limit: readiness answers
+// `true` on a selection failure (the call-time WebError is the report), so an
+// ambiguity/configured-missing deployment cannot be pre-detected here.
+const WEB_CAPABILITIES = [
+  { kind: 'search', label: 'web-search provider', emptyHint: 'Mount a search provider (for example @deepseek-ai/dsh-web-search-deepseek).' },
+  { kind: 'fetch', label: 'web-fetch provider', emptyHint: 'Mount a fetch provider (for example @deepseek-ai/dsh-web-fetch-http).' },
+]
 
-function describeProviderSelection(store, configuredSource, label) {
-  const entries = store instanceof Map ? [...store.values()] : []
-  const usable = (provider) => {
-    try { return typeof provider?.available === 'function' && provider.available() } catch { return false }
-  }
-  const ids = entries.filter(usable).map((provider) => (typeof provider?.id === 'string' ? provider.id : '(unnamed)'))
-  // Mirror the seam's own test EXACTLY: it treats any non-undefined id as a
-  // selection (an empty string included) and looks the RAW value up, so a blank
-  // `web: { searchProvider: '' }` or `DSH_WEB_SEARCH_PROVIDER=` throws
-  // WEB_PROVIDER_CONFIGURED_MISSING at call time. Trimming here would report
-  // such a deployment healthy right up to the first search.
-  const readable = configuredSource !== null && configuredSource !== undefined && configuredSource.readable === true
-  const configured = readable && typeof configuredSource.value === 'string' ? configuredSource.value : null
-  if (configured !== null) {
-    const provider = entries.find((entry) => entry?.id === configured)
-    if (provider === undefined) {
-      return {
-        ok: false,
-        code: 'WEB_PROVIDER_CONFIGURED_MISSING',
-        owner: 'harness',
-        ids,
-        message: label + ' is configured as "' + configured + '", which is not registered; register that provider or clear the selection.',
-      }
-    }
-    if (!usable(provider)) {
-      return {
-        ok: false,
-        code: 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE',
-        owner: 'harness',
-        ids,
-        message: label + ' is configured as "' + configured + '", which is registered but reports unavailable.',
-      }
-    }
-    return { ok: true, code: 'configured', owner: 'harness', ids, message: label + ' uses the explicitly configured provider "' + configured + '".' }
-  }
-  if (ids.length === 1) return { ok: true, code: 'single', owner: 'harness', ids, message: 'ok: exactly one usable ' + label + ': ' + ids[0] }
-  if (ids.length === 0) {
+async function probeWebReadiness(web, { llmProviders = [] } = {}) {
+  if (web === undefined) {
     return {
       ok: false,
-      code: 'WEB_PROVIDER_UNAVAILABLE',
+      code: 'WEB_SERVICE_MISSING',
       owner: 'harness',
-      ids,
-      message: 'no usable ' + label + ' is registered. Register exactly one (for example @deepseek-ai/dsh-web-fetch-http for fetch).',
+      message: 'web service is not mounted; search and fetch cannot be probed.',
+      search: null,
+      fetch: null,
+      warnings: [],
     }
   }
-  if (!readable) {
-    return {
-      ok: true,
-      unverifiable: true,
-      code: 'WEB_PROVIDER_SELECTION_UNVERIFIABLE',
-      owner: 'harness',
+  const inventory = await web.listProviders()
+  const routeProviders = [...new Set(llmProviders.filter((provider) => typeof provider === 'string' && provider))]
+  const capabilities = {}
+  for (const capability of WEB_CAPABILITIES) {
+    const ids = (inventory[capability.kind] ?? []).map((provider) => provider.id)
+    const notReady = []
+    if (capability.kind === 'search') {
+      if (!(await web.searchReady())) {
+        notReady.push({ scope: 'the direct search path', llmProvider: null })
+      }
+      for (const provider of routeProviders) {
+        if (!(await web.searchReady(provider))) notReady.push({ scope: 'the web_search path on route "' + provider + '"', llmProvider: provider })
+      }
+    } else if (!(await web.fetchReady())) {
+      notReady.push({ scope: 'the fetch path', llmProvider: null })
+    }
+    const message = ids.length === 0
+      ? 'no ' + capability.kind + ' provider is registered. ' + capability.emptyHint
+      : notReady.length === 0
+        ? 'ok: ' + ids.length + ' ' + capability.kind + ' provider(s) registered (' + ids.join(', ') + ') and readiness is true'
+          + (ids.length > 1 ? '; the host owns which provider a call selects' : '') + '.'
+        : 'the ' + capability.label + ' reports that it cannot authenticate ' + notReady.map((entry) => entry.scope).join(' and ')
+          + '. Configure credentials/settings, or pin a provider in the host settings page.'
+    capabilities[capability.kind] = {
+      kind: capability.kind,
+      label: capability.label,
       ids,
-      message: 'multiple usable ' + label + ' providers are registered (' + ids.join(', ') + ') and this DSH line exposes no configured-provider id to the preset, so an explicit selection cannot be confirmed from here. The host seam resolves its own selection at call time; verify the web row config (web.searchProvider / web.fetchProvider).',
+      ok: ids.length > 0,
+      ready: ids.length > 0 && notReady.length === 0,
+      multiple: ids.length > 1,
+      notReady,
+      message,
     }
   }
+  const ok = capabilities.search.ok && capabilities.fetch.ok
   return {
-    ok: false,
-    code: 'WEB_PROVIDER_AMBIGUOUS',
-    owner: 'workspace',
-    ids,
-    message: 'multiple usable ' + label + ' providers are registered (' + ids.join(', ') + ') and no provider id is configured; select one explicitly (this deployment sets web.searchProvider / web.fetchProvider).',
+    ok,
+    code: !ok ? 'WEB_PROVIDER_UNAVAILABLE' : capabilities.search.ready && capabilities.fetch.ready ? 'WEB_READY' : 'WEB_READY_WITH_WARNINGS',
+    owner: 'harness',
+    message: ok
+      ? 'web providers are registered; inventory and readiness are reported per capability.'
+      : 'a web capability has no registered provider; external research cannot run.',
+    search: capabilities.search,
+    fetch: capabilities.fetch,
+    warnings: [capabilities.search, capabilities.fetch].filter((capability) => !capability.ready).map((capability) => capability.message),
   }
 }
 
@@ -9606,6 +10010,20 @@ const ORCHESTRATOR_PLUGIN = {
       })
 
       return {
+        withPublishLock: async (lockPath, task) => {
+          const targetPath = await checkedMutationPath(lockPath)
+          if (typeof fs.withPublishLock === 'function') return await fs.withPublishLock(targetPath, task)
+          return await withNativePublishLock(targetPath, async ([bin, ...args]) => {
+            harness.assertNotAborted(callSignal)
+            const flock = await resolveExecutable(subprocess, bin)
+            const confined = await harness.confineArgv({ sandbox, argv: [flock, ...args], policy: resolvePolicy(), signal: callSignal, what: 'project publish lock' })
+            harness.assertNotAborted(callSignal)
+            return subprocess.spawn({
+              argv: confined.argv, cwd: pathutil.normalize(baseDir), graceMs: harness.DEFAULT_GRACE_MS,
+              stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 65536 } },
+            })
+          }, task)
+        },
         // The invoking session's confined command runner. Toolchain helpers use
         // it when present so a TeX build, a counter, or a probe runs inside the
         // same policy as the mutation that staged its inputs.
@@ -9777,6 +10195,18 @@ const ORCHESTRATOR_PLUGIN = {
       return '.'
     }
 
+    function webRouteProviders(cfg) {
+      const providers = new Set()
+      for (const role of config.ALL_RESEARCH_ROLES) {
+        try {
+          const profile = profiles.resolveEffectiveProfile(role, cfg)
+          const parsed = modelparse.parseModelString(profile.model)
+          if (parsed?.provider) providers.add(parsed.provider)
+        } catch { /* an unresolvable role route is reported by the role checks */ }
+      }
+      return [...providers].sort()
+    }
+
     function assertCallingAgent(exec) {
       if (exec?.agent === undefined) throw new Error('This tool requires a calling agent.')
     }
@@ -9901,7 +10331,8 @@ const ORCHESTRATOR_PLUGIN = {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
-      const result = await lifecycle.initRun(fops, { ...args, baseDir }, PRESET_CONFIG_PATH)
+      const claim = args.projectId && args.nodeId ? await preflightClaim(fops, baseDir, args, ctx.get('autoresearchLinear'), exec) : null
+      const result = await lifecycle.initRun(fops, { ...args, baseDir, ...(claim ? { sourceType: claim.authority } : {}) }, PRESET_CONFIG_PATH)
       if (args.projectId && args.nodeId) {
         const claimPatch = {
           leaseId: String(args.issueId) + ':' + String(result.runId ?? ''),
@@ -9913,10 +10344,8 @@ const ORCHESTRATOR_PLUGIN = {
         // canonical field — no second writer). close_node and the projection
         // tools then read the journal as the authoritative local owner of the
         // Linear identity instead of relying on run.json alone.
-        const runSourceType = result.sourceType ?? args.sourceType
-        const linearIssueId = typeof args.issueId === 'string' ? args.issueId.trim() : ''
-        if (runSourceType === 'linear' && linearIssueId) claimPatch.issueId = linearIssueId
-        await projectstate.transitionNode(fops, baseDir, args.projectId, args.nodeId, 'claim', claimPatch)
+        if (claim.authority === 'linear') claimPatch.issueId = claim.issueId
+        await projectstate.transitionNode(fops, baseDir, args.projectId, args.nodeId, 'claim', claimPatch, claim.fence)
       }
       for (const role of config.ALL_RESEARCH_ROLES) {
         if (role === 'implementation_worker' || role === 'review_worker') continue
@@ -9957,7 +10386,7 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 2. anonymize_candidates (fail-closed blinding) ─────────────────────
 
-    tool('autoresearch_anonymize_candidates', 'Create judge-specific anonymized candidate packets and reversible maps for A/B/AB reports. Every packet is built in memory, identity-scrubbed, and scanned before any file is written; a leak fails closed with zero dispatchable artifacts. Candidate-invariant shared material must be supplied as judgeContext and is bound into every packet digest (omitting it fails with SHARED_CANDIDATE_MATERIAL). Returns per-judge flat dispatch primitives (zero-based judge, zero-based pass, judgePacketPath, judgePacketHash, judgeCount, runDigest, contextDigest).', null, async (args, exec) => {
+    tool('autoresearch_anonymize_candidates', 'Create judge-specific anonymized candidate packets and reversible maps for A/B/AB reports. Every packet is built in memory, identity-scrubbed, and scanned before any file is written; a leak fails closed with zero dispatchable artifacts. Candidate-invariant shared material must be supplied as judgeContext and is bound into every packet digest (omitting it fails with SHARED_CANDIDATE_MATERIAL). Returns per-judge flat dispatch primitives (zero-based judge, zero-based pass, judgePacketPath, judgePacketHash, judgeMapHash, judgeCount, runDigest, contextDigest).', null, async (args, exec) => {
       assertCallingAgent(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -9967,29 +10396,19 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 3. parse_ranking ───────────────────────────────────────────────────
 
-    tool('autoresearch_parse_ranking', "Parse a judge response into an ordered ranking. Pass the full blind-packet map record (blindPacket, from judge_NN_map.json): its digest is validated before its label maps are trusted, so a tampered or swapped map cannot misattribute rankings. Optional zero-based pass/judge and contextDigest binding are recorded on the result so cross-pass or cross-judge reuse is detectable.", null, async (args) => {
-      let anonymizedToOriginal = null
-      if (args.blindPacket !== undefined && args.blindPacket !== null) {
-        const map = args.blindPacket
-        if (!util.isPlainObject(map) || map.kind !== 'blind-packet') throw new Error('blindPacket must be a blind-packet map record (judge_NN_map.json).')
-        const { digest: mapDigest, ...mapFields } = map
-        if (typeof mapDigest !== 'string' || mapDigest !== core.sha256Text(core.stableStringify(mapFields))) {
-          throw new Error('blindPacket digest mismatch: the map record is not the one this dispatch was built from; ranking labels cannot be trusted.')
-        }
-        anonymizedToOriginal = map.anonymizedToOriginal
-      }
-      const result = scoring.parseRanking(args.text ?? '', args.allowedLabels ?? [], anonymizedToOriginal)
-      const bindingErrors = []
-      if (args.pass !== undefined && !Number.isInteger(args.pass)) bindingErrors.push('pass must be a zero-based integer')
-      if (args.judge !== undefined && !Number.isInteger(args.judge)) bindingErrors.push('judge must be a zero-based integer')
-      if (args.contextDigest !== undefined && (typeof args.contextDigest !== 'string' || !args.contextDigest.trim())) bindingErrors.push('contextDigest must be a non-empty string')
-      if (bindingErrors.length > 0) {
-        result.bindingErrors = bindingErrors
-        result.valid = false
-      } else {
-        result.binding = { pass: args.pass ?? null, judge: args.judge ?? null, contextDigest: typeof args.contextDigest === 'string' ? args.contextDigest : null }
-      }
-      return result
+    tool('autoresearch_parse_ranking', 'Parse the last ranking line of a promoted judge transcript using the original validated blind dispatch.', null, async (args, exec) => {
+      assertCallingAgent(exec)
+      const baseDir = sessionBaseDir(exec, args)
+      const fops = makeFops(baseDir, exec)
+      const runRoot = abs(baseDir, args.runDir)
+      const { map } = await readJudgeDispatch(fops, runRoot, args)
+      const destination = args.judgePacketPath.replace(/_candidates\.md$/, '.md')
+      const { task } = await readPromotableAttempt(fops, runRoot, args.outputRef, passArtifactRole(destination))
+      if (task.runDigest !== args.runDigest || task.judgeMapHash !== args.judgeMapHash || task.judgePacketHash !== args.judgePacketHash) throw new Error('The judge outputRef belongs to a different blind dispatch.')
+      await assertRunArtifactPath(fops, runRoot, destination)
+      const text = await fops.readText(pathutil.resolveInside(runRoot, destination))
+      if (core.sha256Text(text) !== args.outputRef.hash) throw new Error('The promoted judge transcript hash does not match its recorded outputRef.')
+      return { ...scoring.parseRanking(text, map.labels, map.anonymizedToOriginal), binding: { pass: map.pass, judge: map.judge, contextDigest: map.contextDigest } }
     })
 
     // ── 4. parse_attribution (strict optional causal hypothesis) ──────────
@@ -10009,27 +10428,7 @@ const ORCHESTRATOR_PLUGIN = {
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
       const runDir = abs(baseDir, args.runDir)
-      const result = await resume.validateResume(fops, runDir)
-      const contractFile = await loadRunContract(fops, runDir)
-      let linearProjection = null
-      if (contractFile) {
-        try {
-          const loadedPlan = await projectstate.loadPlan(fops, baseDir, contractFile.projectId, contractFile.artifactRoot || '.research-agent')
-          if (loadedPlan.ok) {
-            const loadedState = await projectstate.loadState(fops, baseDir, contractFile.projectId, loadedPlan.plan, loadedPlan.artifactRoot)
-            const entry = loadedState.state.nodes?.[contractFile.nodeId]
-            if (entry && typeof loadedState.state.project?.linearProjectId === 'string' && loadedState.state.project.linearProjectId.trim()) {
-              const updatedAt = new Date().toISOString()
-              entry.projectionStatus = 'pending'
-              entry.linearProjection = { projectId: loadedState.state.project.linearProjectId, nodeId: contractFile.nodeId, status: entry.status, blockedBy: (entry.causalHolds ?? []).flatMap((hold) => hold.blockedBy ?? []), reason: 'resume reconciliation', updatedAt }
-              entry.updatedAt = updatedAt
-              await projectstate.saveState(fops, baseDir, contractFile.projectId, loadedState.state, loadedPlan.artifactRoot, loadedState.path)
-              linearProjection = entry.linearProjection
-            }
-          }
-        } catch { /* resume diagnosis remains authoritative; projection intent is best-effort */ }
-      }
-      return { ...result, linearProjection }
+      return await resume.validateResume(fops, runDir)
     })
 
     // ── 6. regenerate_checklist ────────────────────────────────────────────
@@ -10106,7 +10505,7 @@ const ORCHESTRATOR_PLUGIN = {
               collected.push({ url: source.url, title: source.title, excerpt: source.snippet, whyRelevant: query })
             }
           } catch (error) {
-            directErrors.push({ kind: 'search', input: query, error: error instanceof Error ? error.message : String(error) })
+            directErrors.push({ kind: 'search', input: query, code: typeof error?.code === 'string' ? error.code : null, error: error instanceof Error ? error.message : String(error) })
           }
         }
         results = collected
@@ -10129,7 +10528,7 @@ const ORCHESTRATOR_PLUGIN = {
             })
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error)
-            directErrors.push({ kind: 'fetch', input: url, error: message })
+            directErrors.push({ kind: 'fetch', input: url, code: typeof error?.code === 'string' ? error.code : null, error: message })
             fetched.push({
               url,
               title: url,
@@ -10299,9 +10698,9 @@ const ORCHESTRATOR_PLUGIN = {
       const runRoot = args.runDir ? abs(baseDir, args.runDir) : null
       let task = ''
       if (runRoot) {
-        task = await buildRoleTaskBase(fops, baseDir, args.runDir, { omitRootHints: hasDispatch, omitUpstreamContext: hasDispatch })
+        task = await buildRoleTaskBase(fops, baseDir, args.runDir, { omitRootHints: hasDispatch, omitUpstreamContext: hasDispatch, live: { exec, linear: ctx.get('autoresearchLinear') } })
         if (hasDispatch) {
-          task += await buildJudgePacketTask(fops, baseDir, runRoot, args)
+          task += renderJudgePacketTask((await readJudgeDispatch(fops, runRoot, args)).packetText)
         } else if (args.task) {
           task += '\n\n' + args.task
         }
@@ -10313,9 +10712,9 @@ const ORCHESTRATOR_PLUGIN = {
       return { ok: true, plan, auditPath, instruction: 'Execute the role with autoresearch_run_role using the same role/task/judge (and the same flat dispatch primitives when judging).' }
     })
 
-    // ── role-child dispatch: the DSH 0.2.1 activation contract ──────────────
-    // 0.2.1 removed `subagents.start` and the per-request `persona` /
-    // `toolFilter` fields; `subagents.startActivation` replaces them, and a
+    // ── role-child dispatch: the DSH 0.2.2 activation contract ──────────────
+    // 0.2.2 flattened SubagentActivationSpec (no nested `request`); it takes
+    // the start-request fields top-level, and a
     // child's whole composition is an Agent Preset selected by id. The role
     // persona is dispatch-dynamic (project prompt override + per-output-mode
     // hygiene) and the tool set is configuration-derived, so no build-time
@@ -10357,7 +10756,7 @@ const ORCHESTRATOR_PLUGIN = {
       // service.
       const presets = ctx.get('agentPresets')
       if (presets === undefined || typeof presets.register !== 'function' || typeof presets.mount !== 'function') {
-        throw roleChildPresetError('the host agentPresets service (agent-preset-registry) is not mounted. DSH 0.2.1 composes every role child from an Agent Preset, so role dispatch requires that row; load a composition that provides it.')
+        throw roleChildPresetError('the host agentPresets service (agent-preset-registry) is not mounted. DSH 0.2.2 composes every role child from an Agent Preset, so role dispatch requires that row; load a composition that provides it.')
       }
       return presets
     }
@@ -10416,21 +10815,25 @@ const ORCHESTRATOR_PLUGIN = {
       const startChild = async (request, context = {}) => {
         const runtime = subagents
         if (runtime === undefined || typeof runtime.startActivation !== 'function') {
-          throw roleChildPresetError('the mounted subagents service does not expose startActivation; this composition predates the DSH 0.2.1 delegation contract.')
+          throw roleChildPresetError('the mounted subagents service does not expose startActivation; this composition predates the activation contract this preset targets.')
         }
         const provider = typeof runtime.getProvider === 'function' ? runtime.getProvider('spawn') : undefined
         if (provider === undefined) throw roleChildPresetError('the "spawn" subagent provider is not registered in this composition, so no role child can start.')
         if (provider.capabilities?.agentPreset !== true) throw roleChildPresetError('the registered "spawn" provider does not advertise the agentPreset capability, so a role child cannot select its composition.')
         const lease = await acquireRoleChildPreset(spec)
         let activation
+        const fallbackLabel = typeof request?.label === 'string' && request.label
+          ? request.label
+          : 'autoresearch ' + role.role
         try {
           activation = await runtime.startActivation({
-            provider: 'spawn',
-            label: typeof request?.label === 'string' && request.label ? request.label : 'autoresearch ' + role.role,
-            // The selection that makes this child the role composed above: the
-            // rc.5 contract has no per-request persona/toolFilter, so omitting
-            // this id would silently join the PARENT preset instead.
-            request: { ...request, agentPreset: lease.id },
+            ...request, // label, prompt, parent, agentOptions?, outputSchema?
+            provider: 'spawn', // spec-owned fields AFTER the spread
+            label: fallbackLabel,
+            // The selection that makes this child the role composed above:
+            // 0.2.2 has no per-request persona/toolFilter, so omitting this id
+            // would silently join the PARENT preset instead.
+            agentPreset: lease.id,
             signal: context?.signal instanceof AbortSignal ? context.signal : baseSignal,
             // Caller delivery: the coordinator awaits the result; the child is
             // not given a fabricated model-facing parent notification.
@@ -10458,17 +10861,22 @@ const ORCHESTRATOR_PLUGIN = {
       assertCallingAgent(exec)
       if (subagents === undefined) throw new Error('subagents service unavailable')
       // Fail closed with the actionable service name instead of surfacing a raw
-      // activation error later: a role child on DSH 0.2.1 is an Agent Preset, so
+      // activation error later: a role child on DSH 0.2.2 is an Agent Preset, so
       // dispatch requires the host preset registry.
       roleAgentPresetsService()
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
       const cfg = await loadConfigFor(fops, baseDir, args.runDir)
-      const hasDispatch = typeof args.judgePacketPath === 'string' && args.judgePacketPath.trim() !== ''
       const capability = await loadCapabilityContext(fops, baseDir, args.runDir)
       const availability = await makeAvailabilityLoader(llm)()
       const role = profiles.resolveEffectiveProfile(args.role, cfg, { judgeIndex: args.judge, attestation: capability.attestation, workspace: baseDir, nodeContract: capability.nodeContract, availability, runDir: args.runDir ? pathutil.relativePath(baseDir, abs(baseDir, args.runDir)) : null })
+      const hasDispatch = role.role === 'research_judge'
+      if (hasDispatch && !args.runDir) throw new Error('A judge requires runDir and the complete dispatch from autoresearch_anonymize_candidates.')
+      if (!hasDispatch && args.judgePacketPath !== undefined) throw new Error('Only research_judge accepts a blind judge dispatch.')
       const outputMode = args.outputMode === 'schema' ? 'schema' : 'text'
+      if (outputMode !== 'text' && ['research_judge', 'research_planner', 'research_integration_editor'].includes(role.role)) throw new Error(role.role + ' must return its required text payload.')
+      if (args.expectedPayload !== undefined && (outputMode !== 'text' || typeof args.expectedPayload !== 'string' || !args.expectedPayload.trim())) throw new Error('expectedPayload must be a non-empty marker for text output.')
+      const expectedPayload = args.expectedPayload ?? null
       if (outputMode === 'schema' && !util.isPlainObject(args.outputSchema)) throw new Error('outputSchema is required when outputMode is schema.')
       const prompt = await resolveRolePrompt(role, args.role, baseDir, fops)
       const personaSuffix = outputMode === 'schema'
@@ -10485,16 +10893,22 @@ const ORCHESTRATOR_PLUGIN = {
       }
       const runRoot = args.runDir ? abs(baseDir, args.runDir) : null
       let task = ''
+      let blindMap = null
       let logicalGroupKey = util.isPlainObject(args.logicalGroupKey) ? args.logicalGroupKey : null
       if (runRoot) {
-        task = await buildRoleTaskBase(fops, baseDir, args.runDir, { omitRootHints: hasDispatch, omitUpstreamContext: hasDispatch })
+        task = await buildRoleTaskBase(fops, baseDir, args.runDir, { omitRootHints: hasDispatch, omitUpstreamContext: hasDispatch, live: { exec, linear: ctx.get('autoresearchLinear') } })
         if (hasDispatch) {
-          task += await buildJudgePacketTask(fops, baseDir, runRoot, args)
+          const blind = await readJudgeDispatch(fops, runRoot, args)
+          task += renderJudgePacketTask(blind.packetText)
+          blindMap = blind.map
         } else if (args.task) {
           task += '\n\n' + args.task
         }
         const { run, contractFile, runDigest } = await readRunAndDigest(fops, runRoot)
-        if (run?.planning === true) {
+        if (!util.isPlainObject(run)) throw new Error('run.json must exist before a role can dispatch into runDir.')
+        if (!contractFile && run.planning !== true && (run.contract?.bound === true || run.projectId || run.nodeId || await fops.exists(pathutil.join(runRoot, 'node-contract.json'))))
+          throw new Error('Bound run contract is missing or invalid. Restore node-contract.json before dispatching a role.')
+        if (run.planning === true) {
           // A PLANNING directory is a real runDir - it has run.json - but it is not
           // an execution run: it is project-scoped, has no node and no node
           // contract, so demanding node-scoped identity of it failed every planning
@@ -10511,21 +10925,27 @@ const ORCHESTRATOR_PLUGIN = {
             // an execution handoff for the same project, pass and role and the two
             // would share one attempt group, owner marker and claim file.
             scope: 'planning',
+            runDigest,
             projectId: planningProjectId,
+            step: args.step ?? '',
             runId: typeof run?.runId === 'string' ? run.runId : '',
             pass: Number.isInteger(args.pass) ? args.pass : (Number.isInteger(run?.pass) ? run.pass : 0),
             role: role.role,
             route: { provider: agentOptions.provider ?? null, model: agentOptions.model ?? null, reasoningEffort: agentOptions.reasoningEffort ?? null },
           }
-        } else if (!logicalGroupKey) {
+        } else {
+          for (const [name, value] of Object.entries({ runDigest, runId: run?.runId, projectId: contractFile?.projectId, nodeId: contractFile?.nodeId, contractDigest: contractFile?.contractDigest, role: role.role, ...(hasDispatch ? { pass: args.pass, judge: args.judge, judgePacketHash: args.judgePacketHash } : {}) })) {
+            if (logicalGroupKey?.[name] !== undefined && logicalGroupKey[name] !== value) throw new Error('logicalGroupKey.' + name + ' does not match the run or judge dispatch.')
+          }
           logicalGroupKey = {
+            scope: contractFile ? 'execution' : 'local',
             runDigest,
-            runId: run?.runId ?? '',
-            projectId: contractFile?.projectId ?? '',
-            nodeId: contractFile?.nodeId ?? '',
-            contractDigest: contractFile?.contractDigest ?? '',
-            step: args.step ?? run?.currentStep ?? '',
-            pass: args.pass ?? run?.currentPass ?? 0,
+            runId: run.runId,
+            projectId: contractFile?.projectId ?? null,
+            nodeId: contractFile?.nodeId ?? null,
+            contractDigest: contractFile?.contractDigest ?? null,
+            step: args.step ?? logicalGroupKey?.step ?? run?.currentStep ?? '',
+            pass: args.pass ?? logicalGroupKey?.pass ?? run?.currentPass ?? 0,
             role: role.role,
             judge: args.judge ?? null,
             judgePacketHash: args.judgePacketHash ?? null,
@@ -10535,6 +10955,7 @@ const ORCHESTRATOR_PLUGIN = {
       } else {
         task = args.task ?? ''
       }
+      if (expectedPayload) task += '\n\nRequired text payload marker: ' + expectedPayload + '.'
       // Phase 3 typed handoff (plan §6): explicit degradation route +
       // coordinator approval tokens, validated before dispatch.
       let degradedModel = null
@@ -10605,7 +11026,7 @@ const ORCHESTRATOR_PLUGIN = {
         }
         const boundContract = util.isPlainObject(contractFile.contract) ? contractFile.contract : null
         const isJudge = role.role === 'research_judge'
-        const inputs = isJudge ? [] : await resolveCurrentDependencyInputs(fops, baseDir, planLoaded.plan, state, contractFile)
+        const inputs = isJudge ? [] : await resolveCurrentDependencyInputs(fops, baseDir, planLoaded.plan, state, contractFile, { exec, linear: ctx.get('autoresearchLinear') })
         if (!isJudge) task += renderPriorOutputTaskInputs(inputs)
         const manifestEntry = core.ROLE_MANIFEST[role.role]
         const attested = capability.attestation !== null && core.attestationOk(capability.attestation, baseDir, Date.now(), runDirRel)
@@ -10631,7 +11052,8 @@ const ORCHESTRATOR_PLUGIN = {
             }),
           role: role.role,
           pass: Number.isInteger(logicalGroupKey.pass) ? logicalGroupKey.pass : 0,
-          description: task.slice(0, 4000),
+          description: task,
+           expectedPayload,
           nextAction: isJudge
             ? 'Rank the anonymized candidates; end with exactly one RANKING: line over the anonymized labels.'
             : 'Execute the task within the declared roots; any cross-scope change is returned as a structured approval request, never applied.',
@@ -10657,6 +11079,7 @@ const ORCHESTRATOR_PLUGIN = {
         if (Number.isInteger(args.judge)) roleTaskFields.judge = args.judge
         if (Number.isInteger(args.judgeCount)) roleTaskFields.judgeCount = args.judgeCount
         if (typeof args.judgePacketHash === 'string' && args.judgePacketHash) roleTaskFields.judgePacketHash = args.judgePacketHash
+        if (blindMap) roleTaskFields.judgeMapHash = blindMap.digest
         if (inputs.length > 0) roleTaskFields.inputs = inputs
         roleTask = roleTaskFields
         // The guard scan covers every path the approval classes protect:
@@ -10665,6 +11088,32 @@ const ORCHESTRATOR_PLUGIN = {
         // must be visible, not merely classified in theory).
         const outputsRel = typeof cfg.outputRoot === 'string' && cfg.outputRoot.trim() ? cfg.outputRoot.trim() : 'outputs'
         guardScan = { roots: [runDirRel, projectDirRel, outputsRel, ...otherRunRoots], otherRunRoots }
+      }
+      if (runRoot && ['planning', 'local'].includes(logicalGroupKey?.scope)) {
+        const manifestEntry = core.ROLE_MANIFEST[role.role]
+        roleTask = {
+          runDigest: logicalGroupKey.runDigest,
+          projectId: logicalGroupKey.projectId,
+          planDigest: null,
+          nodeId: null,
+          contractDigest: null,
+          contextDigest: blindMap?.contextDigest ?? core.digestOf({ runDigest: logicalGroupKey.runDigest, task }),
+          role: role.role,
+          pass: logicalGroupKey.pass,
+          ...(blindMap && { judge: blindMap.judge, judgeCount: blindMap.judgeCount, judgeMapHash: blindMap.digest, judgePacketHash: args.judgePacketHash }),
+          description: task,
+          expectedPayload,
+          nextAction: blindMap ? 'Rank the anonymized candidates using their labels.' : 'Return the requested role payload.',
+          tools: [...role.tools],
+          shellMode: manifestEntry.shellMode,
+          readRoots: [blindMap ? pathutil.join(pathutil.relativePath(baseDir, runRoot), args.judgePacketPath) : pathutil.relativePath(baseDir, runRoot)],
+          writeRoot: null,
+          egress: manifestEntry.egress,
+          attestationDigest: null,
+          outputMode,
+          outputContract: null,
+          route: null,
+        }
       }
       const execution = util.isPlainObject(cfg.roleExecution) ? cfg.roleExecution : {}
       const modelChain = [
@@ -10686,6 +11135,8 @@ const ORCHESTRATOR_PLUGIN = {
       // activation contract.
       const roleChildDispatchState = { started: 0 }
       const roleChildDispatcher = makeRoleChildDispatcher({ role, persona, baseSignal: exec.signal, state: roleChildDispatchState })
+      const taskDigest = core.digestOf({ task, persona, role: role.role, tools: role.tools, roleTask, outputMode, outputSchema: args.outputSchema ?? null, expectedPayload, judgeMapHash: blindMap?.digest ?? null, degradedModel })
+      if (logicalGroupKey) logicalGroupKey = { ...logicalGroupKey, taskDigest }
       const result = await roleRunner.runRole({
         fops,
         startChild: roleChildDispatcher.startChild,
@@ -10702,6 +11153,9 @@ const ORCHESTRATOR_PLUGIN = {
         fallbackCooldownMs: Number.isInteger(execution.modelFallbackCooldownMs) && execution.modelFallbackCooldownMs > 0 ? execution.modelFallbackCooldownMs : undefined,
         outputSchema: args.outputSchema,
         outputMode,
+        taskDigest,
+        expectedPayload,
+        validateJudgeOutput: blindMap ? (text) => scoring.parseRanking(text, blindMap.labels) : null,
         // The runner needs the base dir and artifact root to persist an UNBOUND
         // attempt output, since an unbound run has no run dir to write under. Both
         // are already resolved in this handler; `cfg.artifactRoot` is the same
@@ -10761,7 +11215,7 @@ const ORCHESTRATOR_PLUGIN = {
     // the on-disk blind-packet map record, re-hashes the packet, and embeds
     // the packet text into the judge task. A mismatched pass/judge/candidate
     // set/run digest/context fails before spawn (plan §6.5).
-    async function buildJudgePacketTask(fops, baseDir, runRoot, args) {
+    async function readJudgeDispatch(fops, runRoot, args) {
       const { run, contractFile } = await readRunAndDigest(fops, runRoot)
       if (!util.isPlainObject(run)) throw new Error('run.json must exist before judge spawning.')
       const runDigest = computeRunDigest(run, contractFile)
@@ -10771,12 +11225,15 @@ const ORCHESTRATOR_PLUGIN = {
         pass: args.pass,
         judge: args.judge,
         judgeCount: args.judgeCount,
-        runDigest,
+        runDigest: args.runDigest,
+        judgeMapHash: args.judgeMapHash,
         contextDigest: args.contextDigest,
       }
       const validation = core.validateJudgeDispatch(dispatch, { runDigest })
       if (!validation.ok) throw new Error('Judge dispatch rejected before spawn: ' + validation.errors.join('; '))
       const mapRel = pathutil.dirname(dispatch.judgePacketPath) + '/' + pathutil.basename(dispatch.judgePacketPath).replace(/_candidates\.md$/, '_map.json')
+      await assertRunArtifactPath(fops, runRoot, mapRel)
+      await assertRunArtifactPath(fops, runRoot, dispatch.judgePacketPath)
       const map = await fops.readJson(pathutil.resolveInside(runRoot, mapRel))
       if (!util.isPlainObject(map) || map.kind !== 'blind-packet') {
         throw new Error('Judge packet map is missing or not a blind-packet record: ' + mapRel)
@@ -10785,13 +11242,14 @@ const ORCHESTRATOR_PLUGIN = {
       // labels) cannot misattribute rankings. The digest is defined over the
       // map fields, excluding the digest key itself.
       const { digest: mapDigest, ...mapFields } = map
-      if (typeof mapDigest !== 'string' || mapDigest !== core.sha256Text(core.stableStringify(mapFields))) {
+      if (!core.validateRecord(map).ok || mapDigest !== dispatch.judgeMapHash || mapDigest !== core.sha256Text(core.stableStringify(mapFields))) {
         throw new Error('Judge packet map digest mismatch: the on-disk map record is not the one this dispatch was built from (pass ' + dispatch.pass + ', judge ' + dispatch.judge + ').')
       }
       const bindingErrors = []
       if (map.pass !== dispatch.pass) bindingErrors.push('map.pass=' + map.pass + ' does not match dispatch pass ' + dispatch.pass + '.')
       if (map.judge !== dispatch.judge) bindingErrors.push('map.judge=' + map.judge + ' does not match dispatch judge ' + dispatch.judge + '.')
       if (map.judgeCount !== dispatch.judgeCount) bindingErrors.push('map.judgeCount=' + map.judgeCount + ' does not match dispatch judgeCount ' + dispatch.judgeCount + '.')
+      if (map.packetHash !== dispatch.judgePacketHash) bindingErrors.push('Judge packet hash does not match the validated map.')
       if (map.runDigest !== dispatch.runDigest) bindingErrors.push('run digest mismatch: the map is not bound to this run.')
       if (map.contextDigest !== dispatch.contextDigest) bindingErrors.push('context digest mismatch: the dispatch is not bound to this judge context.')
       if (bindingErrors.length > 0) throw new Error('Judge dispatch rejected before spawn: ' + bindingErrors.join('; '))
@@ -10799,6 +11257,10 @@ const ORCHESTRATOR_PLUGIN = {
       if (core.sha256Text(packetText) !== dispatch.judgePacketHash) {
         throw new Error('Judge packet hash mismatch: the on-disk packet does not match the dispatch (pass ' + dispatch.pass + ', judge ' + dispatch.judge + ').')
       }
+      return { map, packetText }
+    }
+
+    function renderJudgePacketTask(packetText) {
       return '\n\n## Blind judging task (anonymized candidates)\n' +
         'Rank the anonymized candidates below by correctness, source-grounding, decision usefulness, clarity, and restraint. ' +
         'Do not attempt to identify original candidate identities; never reveal or guess them from content. ' +
@@ -10817,16 +11279,16 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 12. finalize_run (contract acceptance gate) ────────────────────────
 
-    tool('autoresearch_finalize_run', 'Mark an AutoResearch run complete and finish it with one self-consistent, exposure-driven output policy. Unbound runs publish their final deliverables under outputs/<issueId>/ as before. Contract-bound (canonical) runs never create per-issue folders: after the acceptance gate passes the state journal node entry is merged (status done, receipts; every other field preserved) and, for the integration node, the project publishes at most one folder, outputs/<projectId>/. The explicit projectContract.deliverables list is the sole exposure request (exact safe relative paths, companions included; [] with no diagnostic mappings finalizes as skipped with no folder); an exposed TeX master additionally publishes its minimal local source-support closure (missing inputs or unresolved labels fail), and rebuildable: true (TeX only) adds the accepted finalBuild recorder closure plus the parsed bibliography union, with every recorded hash re-verified. Internal evidence reaches the user only through exact projectContract.diagnosticMappings entries under audit/. Publication is transactional: owner-marked staging, hash verification, rollback journal, MANIFEST.json last, unmanaged destination files preserved and inventoried. A failed requested publish propagates as a finalize error, never a soft failure. Returns the published paths, journalSync, and projectPublish results. Contract-bound runs are rejected without a current successful acceptance receipt bound to the node-contract digest. Linear-backed projects additionally require the contextDigest from a fresh linear_get_node_context (plan §7.4).', null, async (args, exec) => {
+    tool('autoresearch_finalize_run', 'Complete a current accepted local run. Linear-bound projects must use close_node. Unbound standalone runs publish their per-issue deliverables only.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
-      return await lifecycle.finalizeRun(fops, { ...args, runDir: abs(baseDir, args.runDir), baseDir })
+      return await lifecycle.finalizeRun(fops, { ...args, closeGuard: false, runDir: abs(baseDir, args.runDir), baseDir, exec, linear: ctx.get('autoresearchLinear') })
     })
 
     // ── 12b. publish_preflight (READ-ONLY; issues §2/§3/§4/§5/§9) ──────────
 
-    tool('autoresearch_publish_preflight', 'READ-ONLY dry run of the project publish closure: runs the SAME pre-publication computation autoresearch_finalize_run runs for a contract-bound run and returns EVERY violation in one call — never one-per-attempt, never a write. It reports the full rule-tagged violation list (acceptance-current, stale-run, context-digest, plan-resolvable, deliverable-parse, deliverable-missing, source-support-inputs, source-support-graphics, source-support-labels, rebuild-finalbuild, rebuild-inputs, rebuild-bibliography, binary-hash, trusted-roots, destination-occupancy, cross-run-name-collision, publish-capability), the checks that passed, the trusted system-TeX roots derived from the installed TeX plus the relocatability policy, the exposure entries, the documented collision-scanned roots (publishing run + node run dirs + workspace root only), the acceptance receipt state, the persisted integration input digest, warnings, and a summary. The closure scans ACTIVE LaTeX only (% comments and \\verb/verbatim spans removed), normalizes ./ targets, and hashes every companion over raw bytes (binary files are publishable; missing/unreadable/too-large classes are named). No journal, state, acceptance, destination, or Linear mutation is performed; runDir defaults to the integration node\'s journal run directory. Use it BEFORE finalize to see the whole gate in one shot.', null, async (args, exec) => {
+    tool('autoresearch_publish_preflight', 'Evaluate publication and the current run without persisting a completion. Checks acceptance, run identity, verified integration inputs, deliverables, destination and retained TeX finalBuilds records. Complete the node with autoresearch_close_node after resolving violations.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -10906,7 +11368,7 @@ const ORCHESTRATOR_PLUGIN = {
           instruction: 'Start the integration run or pass runDir explicitly, then re-run autoresearch_publish_preflight.',
         }
       }
-      const prepared = await prepareContractBoundPublish({ fops, baseDir, runDir: runDirAbs, expectedProjectId: projectId, mode: 'preflight' })
+      const prepared = await prepareContractBoundPublish({ fops, baseDir, runDir: runDirAbs, expectedProjectId: projectId, mode: 'preflight', linear: ctx.get('autoresearchLinear'), exec })
       const checks = [...prepared.checks]
       if (suppliedDigest) {
         const persisted = prepared.context.persistedInputDigest
@@ -10955,7 +11417,7 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 14. dependency_check ───────────────────────────────────────────────
 
-    tool('autoresearch_dependency_check', 'Check DSH services, artifact root, config, role templates, Linear credential readiness, the mounted build generation, and TeX toolchain availability offline.', null, async (args, exec) => {
+    tool('autoresearch_dependency_check', 'Check DSH services, artifact root, config, role templates, Linear credential readiness, web provider inventory/readiness (host-owned selection), the mounted build generation, and TeX toolchain availability offline.', null, async (args, exec) => {
       assertCallingAgent(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -10974,35 +11436,37 @@ const ORCHESTRATOR_PLUGIN = {
       checks.push({ name: 'subagents-service', ok: subagents !== undefined, severity: subagents !== undefined ? 'info' : 'error', message: subagents !== undefined ? 'subagents service present; role execution available.' : 'subagents service missing; autoresearch_run_role cannot execute roles.' })
       if (subagents === undefined) recommendations.push('Load a composition that provides the subagents service (spawn provider).')
 
-      // Selection follows the host seam, not raw registration counts (see
-      // describeProviderSelection): an explicit provider id wins over cardinality.
-      const searchSelection = web === undefined ? null : describeProviderSelection(web.searchProviders, readConfiguredProviderId(web, 'search'), 'web-search provider')
-      const fetchSelection = web === undefined ? null : describeProviderSelection(web.fetchProviders, readConfiguredProviderId(web, 'fetch'), 'web-fetch provider')
+      const readiness = web === undefined ? null : await probeWebReadiness(web, { llmProviders: webRouteProviders(cfg) })
       checks.push({
         name: 'web-service',
         ok: !externalResearch || web !== undefined,
         severity: !externalResearch || web !== undefined ? 'info' : 'warn',
         message: web !== undefined ? 'web service present.' : externalResearch ? 'web service missing.' : 'externalResearch=false; web service not required.',
       })
-      // Severity separates "not healthy" from "not verifiable": on a DSH line
-      // that exposes no configured-provider id, a multi-provider store is a
-      // WARNING (the host seam resolves its own selection at call time), never
-      // the WEB_PROVIDER_AMBIGUOUS blocker it used to report.
-      const selectionSeverity = (selection) => (selection !== null && selection.unverifiable === true ? 'warn' : 'info')
-      checks.push({
-        name: 'web-search-provider',
-        ok: !externalResearch || (searchSelection !== null && searchSelection.ok),
-        severity: !externalResearch ? 'info' : (searchSelection === null ? 'warn' : selectionSeverity(searchSelection)),
-        message: !externalResearch ? 'externalResearch=false; search provider not required.' : searchSelection.message,
-      })
-      checks.push({
-        name: 'web-fetch-provider',
-        ok: !externalResearch || (fetchSelection !== null && fetchSelection.ok),
-        severity: !externalResearch ? 'info' : (fetchSelection === null ? 'warn' : selectionSeverity(fetchSelection)),
-        message: !externalResearch ? 'externalResearch=false; fetch provider not required.' : fetchSelection.message,
-      })
-      if (externalResearch && searchSelection !== null && (searchSelection.unverifiable === true || !searchSelection.ok)) recommendations.push(searchSelection.message)
-      if (externalResearch && fetchSelection !== null && (fetchSelection.unverifiable === true || !fetchSelection.ok)) recommendations.push(fetchSelection.message)
+      // Readiness is the seam's own fact. Inventory absence is a failure;
+      // credentials reported as not ready is a warning; several registered
+      // providers alone is normal because the host owns selection.
+      const webCapabilityCheck = (name, capability) => {
+        if (capability === null) {
+          checks.push({
+            name,
+            ok: !externalResearch,
+            severity: externalResearch ? 'error' : 'info',
+            message: externalResearch ? 'web service missing; this capability cannot be probed.' : 'externalResearch=false; not required.',
+          })
+          return
+        }
+        const severity = !externalResearch ? 'info' : capability.ok ? (capability.ready ? 'info' : 'warn') : 'error'
+        checks.push({
+          name,
+          ok: !externalResearch || (capability.ok && capability.ready),
+          severity,
+          message: !externalResearch ? 'externalResearch=false; not required.' : capability.message,
+        })
+        if (externalResearch && (!capability.ok || !capability.ready)) recommendations.push(capability.message)
+      }
+      webCapabilityCheck('web-search-provider', readiness?.search ?? null)
+      webCapabilityCheck('web-fetch-provider', readiness?.fetch ?? null)
 
       const artifactRoot = cfg.artifactRoot ?? '.research-agent'
       const artifactRootPath = abs(baseDir, artifactRoot)
@@ -11265,14 +11729,14 @@ const ORCHESTRATOR_PLUGIN = {
           ? { goal: result.projectContract.goal, deliverables: result.projectContract.deliverables, acceptance: result.projectContract.acceptance, test: result.projectContract.test, wordBudget: result.projectContract.wordBudget, rebuildable: result.projectContract.rebuildable, diagnosticMappings: result.projectContract.diagnosticMappings }
           : null,
         instruction: result.ok
-          ? 'Plan valid as the canonical shape. Write plan.json + empty state.json under .research-agent/projects/<id>/ BEFORE any Linear side effect, then create the project and one issue per node.'
+          ? 'Write the approved plan.json and state.json with one pinned completionAuthority (linear by default, local by explicit user choice). In Linear mode, bind the project and one issue per node before claiming work.'
           : (result.legacyFingerprint
             ? 'Not canonical: ' + (result.errors[0] ?? '') + ' (legacy shape: ' + result.legacyFingerprint + '). Run autoresearch_migration_diagnostic for the closed catalog entry.'
             : 'Plan invalid. Fix the reported errors and re-validate before presenting or creating Linear artifacts.'),
       }
     })
 
-    tool('autoresearch_node_transition', 'Coordinator-only: persist one focused node lifecycle transition in state.json. Linear projection is a separate explicit step through linear_project_node. For Linear-bound projects, claim/complete/retry require contextDigest — the SHA-256 digest of the Linear issue\'s Current Node Context block from a fresh linear_get_node_context (plan §7.4); the digest is recorded on the node entry as a pointer only. The journal node carries only the canonical `receipts` string array, written by finalize — there is deliberately no receipt object parameter; pass the acceptance hash as a journal `receipts` entry only through the tools that own it.', null, async (args, exec) => {
+    tool('autoresearch_node_transition', 'Persist a focused lifecycle transition in the project journal. Use autoresearch_close_node for completion and its acceptance receipts. Linear-bound claim and retry require a fresh Current Node Context digest.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -11281,336 +11745,187 @@ const ORCHESTRATOR_PLUGIN = {
       // from the caller into the journal node entry, but the node schema has
       // only `receipts` (string array) and finalize is its single writer —
       // an object here corrupted the journal (issue §10.3).
-      for (const key of ['causalHolds', 'leaseId', 'runDir', 'contextDigest']) if (args[key] !== undefined) patch[key] = args[key]
+      for (const key of ['causalHolds', 'leaseId', 'runDir', 'contextDigest', 'failureReason']) if (args[key] !== undefined) patch[key] = args[key]
       const projectId = util.requiredString(args.projectId, 'projectId')
       const nodeId = util.requiredString(args.nodeId, 'nodeId')
-      const transition = await projectstate.transitionNode(fops, baseDir, projectId, nodeId, args.transition, patch)
+      const claim = ['claim', 'retry'].includes(args.transition)
+        ? await preflightClaim(fops, baseDir, args, ctx.get('autoresearchLinear'), exec) : null
+      const transition = await projectstate.transitionNode(fops, baseDir, projectId, nodeId, args.transition, patch, claim?.fence)
       const projectionStatus = transition.state.nodes[nodeId]?.status ?? 'todo'
       return { ok: true, ...transition, contextDigest: transition.state.nodes[nodeId]?.contextDigest ?? null, contextDigestAt: transition.state.nodes[nodeId]?.contextDigestAt ?? null, linearProjection: { projectId, nodeId, status: projectionStatus, blockedBy: (transition.state.nodes[nodeId]?.causalHolds ?? []).flatMap((hold) => hold.blockedBy ?? []), reason: (transition.state.nodes[nodeId]?.causalHolds ?? []).map((hold) => hold.reason).filter(Boolean).join('; ') } }
     })
 
     // ── 18b. close_node: the ONE node close-out operation (issue §7) ───────
 
-    tool('autoresearch_close_node', 'Coordinator-only: close ONE node out in a single idempotent operation, replacing the six-step Linear close-out choreography (issue §7). NON-LINEAR projects: the journal transition complete (canonical runDir/receipts fields only; never a receipt object) plus a consolidated receipt with linear:"not-bound" — no Linear call is made. LINEAR-BOUND projects, in order: resolve the issue id from the journal, then from the recorded run.json.issueId of the contract-bound run (the exact node issue id the run was initialized with — an audit input, never a guess; absent in both = fail closed), read a fresh Current Node Context through the lazily resolved autoresearchLinear facet service (missing facet = fail closed, non-Linear projects keep working), write the done context with a bounded CAS retry using a fresh digest per attempt (doneContext is merged over the live block, nodeId/status forced), post an idempotent close comment whose marker is derived from the close receipt digest, move the issue to Done (stateId from args or resolved by name from workspace metadata), project the required evidence event with a deterministic at (never the current clock), and ONLY THEN commit the journal complete transition with the fresh contextDigest and finalize-derived receipts. Fail closed: a failed Linear step never marks the journal done. A partially applied close returns ok:false with the ids already written and a retry instruction; every step is idempotent, so re-calling converges on the same comment/event/marker. Return: one consolidated receipt { ok, projectId, nodeId, journal, linear: { contextDigest, commentId, commentMarker, issueState, evidenceEventDigest, evidenceAt, evidenceAtSource } | "not-bound", steps: [{ step, ok, id?, detail }], receiptDigest }.', null, async (args, exec) => {
+    tool('autoresearch_close_node', 'Complete the exact accepted active project run. After publication, a Linear-bound node becomes Done only after confirming Linear completion. Retry pending completion with the same run and a fresh context digest. A non-Linear project needs only projectId and nodeId.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
       const projectId = util.requiredString(args.projectId, 'projectId')
       const nodeId = util.requiredString(args.nodeId, 'nodeId')
-      if (!util.isPlainObject(args.doneContext)) throw new Error('doneContext (the owned node context update object) is required.')
-      if (!util.isPlainObject(args.evidence)) throw new Error('evidence ({ type, summary, evidence?, at? }) is required.')
-      if (args.doneContext.nodeId !== undefined && String(args.doneContext.nodeId).trim() !== nodeId) {
-        throw new Error('doneContext.nodeId (' + String(args.doneContext.nodeId) + ') does not match the target node (' + nodeId + ').')
-      }
-      if (args.doneContext.status !== undefined && args.doneContext.status !== 'done') {
-        throw new Error('doneContext.status must be "done": close_node cannot close a node into status ' + String(args.doneContext.status) + '.')
-      }
-      if (typeof args.evidence.type !== 'string' || !args.evidence.type.trim()) throw new Error('evidence.type is required (a closed evidence event type).')
-      if (typeof args.evidence.summary !== 'string' || !args.evidence.summary.trim()) throw new Error('evidence.summary is required.')
-      // Validate the caller's done-context update through the core BEFORE any
-      // read or write: nodeId comes from the tool argument and status is forced
-      // to done, so a close can neither close a different node nor leave it open.
-      core.normalizeContextState({ ...args.doneContext, nodeId, status: 'done' })
-
       const cfg = await config.loadProjectConfig(fops, baseDir, { presetConfigPath: PRESET_CONFIG_PATH })
       const plan = await projectstate.loadPlan(fops, baseDir, projectId, cfg.artifactRoot)
-      if (!plan.ok) throw new Error('autoresearch_close_node blocked: ' + plan.error)
-      if (!(plan.plan.nodes ?? []).some((node) => node.id === nodeId)) throw new Error('autoresearch_close_node blocked: node ' + nodeId + ' is not part of plan ' + projectId + '; the journal and the plan must agree before a close.')
-      const loadedState = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot ?? cfg.artifactRoot)
-      if (!loadedState.state) throw new Error('autoresearch_close_node blocked: PROJECT_STATE_INVALID — the journal at ' + loadedState.path + ' failed validation and will not be written against. ' + (loadedState.errors ?? []).join(' '))
-      const state = loadedState.state
-      const entry = util.isPlainObject(state.nodes?.[nodeId]) ? state.nodes[nodeId] : null
-      if (!entry) throw new Error('autoresearch_close_node blocked: the journal has no entry for node ' + nodeId + '.')
-      if (entry.status === 'blocked') throw new Error('autoresearch_close_node blocked: node ' + nodeId + ' is blocked on a user decision; resolve the decision and release the hold before closing.')
-      const linearBound = util.isPlainObject(state.project) && typeof state.project.linearProjectId === 'string' && state.project.linearProjectId.trim() !== ''
-      const integrationId = plan.plan.integrationId ?? 'integration'
-
-      // ── the run and the canonical completion fields ──────────────────────
-      const requestedRunDir = typeof args.runDir === 'string' && args.runDir.trim()
-        ? args.runDir.trim()
-        : (typeof entry.runDir === 'string' ? entry.runDir.trim() : '')
-      const runDirAbs = requestedRunDir ? absPath(baseDir, requestedRunDir) : ''
-      let contractFile = null
-      let acceptance = null
-      let completion = { status: 'done', runDir: runDirAbs ? pathutil.relativePath(baseDir, runDirAbs) : '', runStatus: '', causalHolds: [], receipts: [] }
-      let receiptsSource = 'no run directory recorded: receipts=[]'
-      if (runDirAbs) {
-        contractFile = await loadRunContract(fops, runDirAbs)
-        if (contractFile) {
-          if (contractFile.projectId !== projectId || contractFile.nodeId !== nodeId) {
-            throw new Error('autoresearch_close_node blocked: the run at ' + pathutil.relativePath(baseDir, runDirAbs) + ' is bound to ' + contractFile.projectId + '/' + contractFile.nodeId + ', not ' + projectId + '/' + nodeId + '.')
-          }
-          // Reopen protection (plan §8.3): the journal entry's CURRENT run must
-          // be the run being closed — a stale pre-reopen run cannot close it.
-          if (typeof entry.runDir === 'string' && entry.runDir.trim()) {
-            const journalRunAbs = pathutil.normalize(absPath(baseDir, entry.runDir.trim()))
-            if (journalRunAbs !== pathutil.normalize(runDirAbs)) {
-              throw new Error('autoresearch_close_node refused a stale run: the journal entry for node ' + nodeId + ' points at ' + entry.runDir + ' but the close targets ' + pathutil.relativePath(baseDir, runDirAbs) + '. The node was reopened (plan §8.3); close the current run instead.')
-            }
-          }
-          acceptance = await loadAcceptance(fops, runDirAbs)
-          const outputName = (typeof contractFile.contract?.outputContract?.artifactPath === 'string' && contractFile.contract.outputContract.artifactPath.trim())
-            ? contractFile.contract.outputContract.artifactPath.trim()
-            : (contractFile.artifactFormat === 'tex' ? 'output.tex' : 'final.md')
-          const outputHash = await hashFile(fops, pathutil.resolveInside(runDirAbs, outputName))
-          if (!core.acceptanceIsCurrent(acceptance, contractFile.contractDigest, outputHash)) {
-            throw new Error('autoresearch_close_node blocked: a contract-bound run cannot close without a current successful acceptance receipt bound to the node-contract digest (plan §4.3). Call autoresearch_record_acceptance and retry.')
-          }
-          completion = await deriveNodeCompletionFields(baseDir, runDirAbs, acceptance, outputHash)
-          receiptsSource = 'contract-bound acceptance ' + String(acceptance.receiptHash).slice(0, 12) + '... + accepted artifact ' + String(outputHash).slice(0, 12) + '...'
-        } else {
-          completion = { status: 'done', runDir: pathutil.relativePath(baseDir, runDirAbs), runStatus: 'complete', causalHolds: [], receipts: [] }
-          receiptsSource = 'unbound legacy run (no node-contract.json): receipts=[]'
-        }
+      if (!plan.ok) throw new Error(plan.error)
+      const loaded = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)
+      const entry = loaded.state?.nodes?.[nodeId]
+      if (!entry?.runDir || (args.runDir && abs(baseDir, args.runDir) !== abs(baseDir, entry.runDir))) {
+        throw new Error('COMPLETION_STALE: close requires the current bound journal run. ' + (loaded.errors ?? []).join(' '))
       }
-
-      // Never destroy receipts the journal already records: finalize is their
-      // canonical writer, so a close that can derive nothing from the run (an
-      // absent or unbound legacy run) preserves the recorded array instead of
-      // overwriting it with [].
-      if (completion.receipts.length === 0 && Array.isArray(entry.receipts) && entry.receipts.some(Boolean)) {
-        completion.receipts = [...entry.receipts]
-        receiptsSource = 'journal-recorded receipts preserved (nothing derivable from this close)'
-      }
-
-      const receipt = {
-        ok: true,
-        projectId,
-        nodeId,
-        linear: linearBound ? { contextDigest: null, commentId: null, commentMarker: null, issueState: null, evidenceEventDigest: null, evidenceAt: null, evidenceAtSource: null } : 'not-bound',
-        journal: null,
-        steps: [],
-      }
-      const recordStep = (stepName, ok, detail, id) => {
-        const row = { step: stepName, ok }
-        if (typeof id === 'string' && id) row.id = id
-        if (typeof detail === 'string' && detail) row.detail = detail
-        receipt.steps.push(row)
-        return row
-      }
-      const fail = (stepName, error, retryInstruction) => {
-        const message = error instanceof Error ? error.message : String(error)
-        recordStep(stepName, false, message)
-        receipt.ok = false
-        receipt.error = message
-        if (retryInstruction) receipt.retryInstruction = retryInstruction
-        return receipt
-      }
-      recordStep('receipts', true, receiptsSource + (completion.receipts.filter(Boolean).length > 0 ? ' (' + completion.receipts.filter(Boolean).length + ' value(s))' : ''))
-
-      let closeDigest = ''
-      if (linearBound) {
-        // Lazy resolution at CALL time — never captured in apply (a mount-order
-        // capture can stay undefined forever). Absent facet = fail closed with
-        // the unmounted row named; non-Linear projects never need it.
-        const linear = ctx.get('autoresearchLinear')
-        const linearMethods = ['readNodeContext', 'updateNodeContext', 'createComment', 'updateIssueState', 'postEvidenceEvent']
-        const missingMethods = linearMethods.filter((method) => typeof linear?.[method] !== 'function')
-        if (missingMethods.length > 0) {
-          throw new Error('autoresearch_close_node requires the autoresearchLinear facet service, but ctx.get(\'autoresearchLinear\') is ' + (linear === undefined ? 'undefined' : 'missing ' + missingMethods.join(', ')) + '. The tool-linear row must mount INSIDE the preset\'s isolated autoresearch group (one realm for both rows); fix the composition, or close a non-Linear project (linear:"not-bound" needs no facet).')
-        }
-        // Resolution order is journal -> run.json -> fail closed, and each step
-        // is an authoritative AUDIT input, not a guess: the journal entry is the
-        // local owner of the identity (init_run's claim transition records it for
-        // new Linear-backed runs), and a contract-bound run's run.json records
-        // the exact node issue id the run was initialized with (same node
-        // namespace, asserted both directions). An absent id in both is a
-        // reconciliation gap that must be repaired, never defaulted.
-        let issueId = typeof entry.issueId === 'string' && entry.issueId.trim() ? entry.issueId.trim() : ''
-        let issueIdSource = 'journal'
-        if (!issueId && runDirAbs) {
-          const runFile = await fops.readJson(pathutil.resolveInside(runDirAbs, 'run.json'))
-          if (util.isPlainObject(runFile) && typeof runFile.issueId === 'string' && runFile.issueId.trim()) {
-            issueId = runFile.issueId.trim()
-            issueIdSource = 'run.json'
-          }
-        }
-        if (!issueId) {
-          throw new Error('autoresearch_close_node blocked: Linear-bound node ' + nodeId + ' has no Linear issue id (journal state.nodes[nodeId].issueId and run.json.issueId are both empty). Reconcile the project first (autoresearch_project_status with linear_list_issues) and record the node issue id; close_node will not guess a Linear identity.')
-        }
-        recordStep('issue', true, 'issue id ' + issueId + ' (source: ' + issueIdSource + ')')
-
-        // Deterministic evidence time: a retried close MUST derive the same
-        // event digest, so the current clock is never used. Prefer the
-        // caller's explicit at, then the acceptance receipt's recorded
-        // issuedAt, then a caller-supplied doneContext.lastVerified.at.
-        const suppliedAt = typeof args.evidence.at === 'string' && args.evidence.at.trim() ? args.evidence.at.trim() : ''
-        const acceptanceAt = typeof acceptance?.issuedAt === 'string' && acceptance.issuedAt ? acceptance.issuedAt : ''
-        const doneAt = util.isPlainObject(args.doneContext.lastVerified) && typeof args.doneContext.lastVerified.at === 'string' && args.doneContext.lastVerified.at ? args.doneContext.lastVerified.at : ''
-        const evidenceAt = suppliedAt || acceptanceAt || doneAt
-        const evidenceAtSource = suppliedAt ? 'argument' : (acceptanceAt ? 'acceptance.issuedAt' : (doneAt ? 'doneContext.lastVerified.at' : 'unavailable'))
-        if (!evidenceAt) {
-          return fail('evidence', new Error('cannot derive a deterministic evidence timestamp: pass evidence.at (ISO-8601). A retried close must derive the same event digest, so the current clock is never used.'), 'Pass evidence.at and re-call; every step is idempotent and nothing has been written yet.')
-        }
-        let evidenceEvent
-        try {
-          evidenceEvent = core.makeEvidenceEvent({ projectId, nodeId, type: args.evidence.type, summary: args.evidence.summary, evidence: Array.isArray(args.evidence.evidence) ? args.evidence.evidence : [], at: evidenceAt })
-        } catch (error) {
-          return fail('evidence', error, 'Fix evidence.type/summary and re-call; nothing Linear-side was written.')
-        }
-
-        // ── step 1: fresh Current Node Context read ────────────────────────
-        let liveRead
-        try {
-          liveRead = await linear.readNodeContext({ exec, baseDir, projectId, nodeId, issueId })
-        } catch (error) {
-          return fail('context-read', error, 'Linear was not mutated; re-call close_node after the read fault clears. Every step is idempotent.')
-        }
-        if (!liveRead || liveRead.ok !== true || !util.isPlainObject(liveRead.context)) {
-          return fail('context-read', new Error('the issue has no valid Current Node Context block (status: ' + String(liveRead?.status ?? 'unknown') + '); close_node will not invent one.'), 'Initialize/repair the node context with linear_get_node_context + linear_update_node_context, then re-call close_node; nothing Linear-side was written.')
-        }
-        let liveContext = liveRead.context
-        let liveDigest = core.contextBlockDigest(liveContext)
-        const suppliedDigest = typeof args.contextDigest === 'string' && args.contextDigest.trim() ? args.contextDigest.trim() : ''
-        recordStep('context-read', true, 'fresh live block digest ' + liveDigest.slice(0, 12) + '...' + (suppliedDigest ? (suppliedDigest === liveDigest ? '; supplied contextDigest matches the live block' : '; supplied contextDigest was STALE and is not written against (fresh digest used)') : ''))
-
-        // ── step 2: done-context write, bounded CAS retry, fresh digest/attempt
-        let doneDigest = ''
-        let updateResult = null
-        const maxCasAttempts = 3
-        for (let attempt = 1; !updateResult && attempt <= maxCasAttempts; attempt += 1) {
-          if (liveRead.nodeIdMismatch) {
-            return fail('context-update', new Error('the issue\'s Current Node Context block belongs to a different node; refusing to rewrite it.'), 'Repair the issue/context binding, then re-call close_node. Nothing Linear-side was written.')
-          }
-          const doneState = core.normalizeContextState({ ...liveContext, ...args.doneContext, nodeId, status: 'done' })
-          doneDigest = core.contextBlockDigest(doneState)
-          try {
-            const updated = await linear.updateNodeContext({ exec, baseDir, projectId, nodeId, issueId, state: doneState, expectedContextDigest: liveDigest, reason: 'autoresearch_close_node: close node ' + nodeId })
-            if (!updated || updated.ok !== true) throw new Error('Linear context update returned ok:false' + (updated?.outboxStatus ? ' (outbox ' + updated.outboxStatus + ')' : ''))
-            if (updated.contextDigest !== doneDigest) throw new Error('context read-back digest ' + String(updated.contextDigest).slice(0, 12) + '... does not equal the intended ' + doneDigest.slice(0, 12) + '...')
-            updateResult = updated
-            recordStep('context-update', true, 'done context committed on attempt ' + attempt + ' (digest ' + doneDigest.slice(0, 12) + '...)')
-          } catch (error) {
-            if (error?.code === 'LINEAR_CONTEXT_CONCURRENT' && attempt < maxCasAttempts) {
-              recordStep('context-retry', true, 'LINEAR_CONTEXT_CONCURRENT on attempt ' + attempt + '; re-reading the live block and retrying with a fresh digest')
-              try {
-                liveRead = await linear.readNodeContext({ exec, baseDir, projectId, nodeId, issueId })
-                if (!liveRead || liveRead.ok !== true || !util.isPlainObject(liveRead.context)) {
-                  return fail('context-update', new Error('the context block disappeared during the CAS retry'), 'Repair the node context and re-call; no Linear mutation was committed by this call.')
-                }
-                liveContext = liveRead.context
-                liveDigest = core.contextBlockDigest(liveContext)
-              } catch (readError) {
-                return fail('context-update', readError, 'The CAS could not be retried (the fresh read failed); re-call close_node. No Linear mutation was committed by this call.')
-              }
-            } else {
-              const casExhausted = error?.code === 'LINEAR_CONTEXT_CONCURRENT'
-              const failure = casExhausted
-                ? new Error('the context CAS did not converge within ' + maxCasAttempts + ' fresh-digest attempts (last error: ' + (error instanceof Error ? error.message : String(error)) + ')')
-                : error
-              return fail('context-update', failure, 'The done-context write did not commit; no Linear mutation was made by close_node after it. Re-read the context and re-call — the CAS retry path stays bounded.')
-            }
-          }
-        }
-        if (!updateResult) {
-          return fail('context-update', new Error('the context CAS did not converge within ' + maxCasAttempts + ' attempts'), 'Another writer is changing the block too quickly; re-call close_node once the run is quiet. No Linear mutation was committed by this call.')
-        }
-
-        // The close receipt digest binds ONLY deterministic, digest-bound
-        // payloads (the final context digest, the canonical journal receipts,
-        // the evidence event payload/digest) — never a clock, a transport id,
-        // or the live block's lastVerified — so a retried close derives the
-        // same marker and converges on the comment it already posted.
-        const stateSelector = typeof args.stateId === 'string' && args.stateId.trim() ? args.stateId.trim() : (typeof args.stateName === 'string' && args.stateName.trim() ? args.stateName.trim() : 'Done')
-        closeDigest = core.sha256Text(core.stableStringify({
-          kind: 'close-receipt',
-          projectId,
-          nodeId,
-          issueId,
-          contextDigest: doneDigest,
-          receipts: completion.receipts,
-          evidence: { type: evidenceEvent.type, summary: evidenceEvent.summary, evidence: evidenceEvent.evidence, at: evidenceEvent.at, digest: evidenceEvent.digest },
-          state: stateSelector,
-        }))
-        const commentMarker = typeof args.idempotencyMarker === 'string' && args.idempotencyMarker.trim() ? args.idempotencyMarker.trim() : core.CLOSE_COMMENT_MARKER_PREFIX + closeDigest
-        const defaultCommentBody = [
-          '## AutoResearch: Node Close-Out',
-          '',
-          'Marker: ' + commentMarker,
-          '',
-          '- Project: `' + projectId + '`',
-          '- Node: `' + nodeId + '`' + (nodeId === integrationId ? ' (integration)' : ''),
-          '- Issue: `' + issueId + '`',
-          '- Context digest: `' + doneDigest + '`',
-          '- Target state: ' + stateSelector,
-          '- Journal receipts: ' + (completion.receipts.filter(Boolean).length > 0 ? completion.receipts.filter(Boolean).map((value) => '`' + value + '`').join(', ') : '(none)'),
-          '- Evidence event: `' + evidenceEvent.digest + '` (' + evidenceEvent.type + ', at ' + evidenceEvent.at + ' from ' + evidenceAtSource + ')',
-          '- Close receipt digest: `' + closeDigest + '`',
-        ].join('\n')
-        const commentBody = typeof args.commentBody === 'string' && args.commentBody.trim()
-          ? args.commentBody.trim() + '\n\nMarker: ' + commentMarker
-          : defaultCommentBody
-
-        // ── step 3: idempotent close comment (receipt-digest marker) ───────
-        let commentResult
-        try {
-          commentResult = await linear.createComment({ exec, baseDir, issueId, body: commentBody, idempotencyMarker: commentMarker })
-          if (!commentResult || commentResult.ok !== true || commentResult.success === false) throw new Error('Linear close comment returned success:false' + (commentResult?.commentId ? ' (comment ' + commentResult.commentId + ')' : ''))
-        } catch (error) {
-          return fail('comment', error, 'The done-context write landed (digest ' + doneDigest + '); the close comment did not. Re-call close_node — the comment marker is derived from the close receipt digest, so a retry posts exactly ONE comment. The journal is NOT marked done.')
-        }
-        receipt.linear.commentId = commentResult.commentId ?? null
-        receipt.linear.commentMarker = commentMarker
-        recordStep('comment', true, (commentResult.skipped ? 'close comment already present with the marker (replay)' : 'close comment posted') + (commentResult.commentId ? ' id=' + commentResult.commentId : ''), commentResult.commentId)
-
-        // ── step 4: issue state Done (stateId arg or resolved by name) ─────
-        const requestedStateId = typeof args.stateId === 'string' && args.stateId.trim() ? args.stateId.trim() : ''
-        const requestedStateName = typeof args.stateName === 'string' && args.stateName.trim() ? args.stateName.trim() : 'Done'
-        let stateResult
-        try {
-          stateResult = await linear.updateIssueState({ exec, baseDir, issueId, stateId: requestedStateId, stateName: requestedStateName })
-          if (!stateResult || stateResult.ok === false || stateResult.success === false) throw new Error('Linear issue state mutation returned success:false')
-        } catch (error) {
-          return fail('issue-state', error, 'The context write and close comment landed; the issue was NOT confirmed Done. Re-call close_node — every prior step is idempotent. The journal is NOT marked done.')
-        }
-        const issueStateName = stateResult.state ?? (requestedStateId || requestedStateName)
-        receipt.linear.issueState = issueStateName
-        recordStep('issue-state', true, 'issue state reported as ' + issueStateName + (requestedStateId ? ' (stateId ' + requestedStateId + ')' : ' (' + requestedStateName + ' resolved by name)'))
-
-        // ── step 5: project-republished evidence event (digest marker) ─────
-        let evidenceResult
-        try {
-          evidenceResult = await linear.postEvidenceEvent({ exec, baseDir, projectId, issueId, nodeId, type: evidenceEvent.type, summary: evidenceEvent.summary, evidence: evidenceEvent.evidence, at: evidenceEvent.at })
-          if (!evidenceResult || evidenceResult.ok !== true || evidenceResult.success === false) throw new Error('Linear evidence event projection returned success:false')
-        } catch (error) {
-          return fail('evidence', error, 'The context write, close comment, and Done state landed; the evidence event did not. Re-call close_node — the event marker is derived from the event digest, so replay converges. The journal is NOT marked done.')
-        }
-        receipt.linear.evidenceEventDigest = evidenceResult.event?.digest ?? evidenceEvent.digest
-        receipt.linear.evidenceAt = evidenceEvent.at
-        receipt.linear.evidenceAtSource = evidenceAtSource
-        receipt.linear.contextDigest = updateResult.contextDigest ?? doneDigest
-        recordStep('evidence', true, evidenceEvent.type + ' event digest ' + receipt.linear.evidenceEventDigest + ' (at from ' + evidenceAtSource + ')', evidenceResult.commentId ?? null)
-      }
-
-      // ── journal: ONLY after every Linear step succeeded (fail closed) ────
-      const journalPatch = { receipts: completion.receipts }
-      if (completion.runDir) journalPatch.runDir = completion.runDir
-      if (contractFile) journalPatch.runStatus = 'complete'
-      if (linearBound) journalPatch.contextDigest = receipt.linear.contextDigest
+      const runDir = abs(baseDir, entry.runDir)
+      const linear = ctx.get('autoresearchLinear')
+      const key = JSON.stringify([baseDir, projectId])
+      if (activeCompletions.has(key)) throw new Error('COMPLETION_BUSY: a completion is in progress for this project. Retry when it settles.')
+      activeCompletions.add(key)
       try {
-        const transition = await projectstate.transitionNode(fops, baseDir, projectId, nodeId, 'complete', journalPatch)
-        const after = util.isPlainObject(transition.state?.nodes?.[nodeId]) ? transition.state.nodes[nodeId] : {}
-        receipt.journal = {
-          ok: true,
-          nodeId,
-          transition: 'complete',
-          status: after.status ?? 'done',
-          runDir: after.runDir ?? completion.runDir,
-          receipts: Array.isArray(after.receipts) ? after.receipts : completion.receipts,
-          contextDigest: after.contextDigest ?? null,
-          path: pathutil.relativePath(baseDir, loadedState.path),
+        const result = await lifecycle.finalizeRun(fops, { ...args, baseDir, runDir, expectedProjectId: projectId, expectedNodeId: nodeId, linear, exec, closeGuard: true })
+        const journal = result.journalSync
+        const receipt = { ...result, ok: true, projectId, nodeId, journal, receiptDigest: result.completionId, steps: [] }
+        if (result.linear === 'not-bound') return receipt
+        const input = { exec, baseDir, projectId, nodeId, issueId: journal.issueId, linearProjectId: loaded.state.project.linearProjectId }
+        if (journal.status === 'done' && journal.projectionStatus === 'confirmed') {
+          if (nodeId === plan.plan.integrationId) {
+            const verified = await readIntegrationInputs(fops, baseDir, plan.plan, loaded.state, { linear, exec })
+            if (!verified.digest || verified.digest !== loaded.state.integration?.inputDigest) throw new Error('Integration inputs no longer confirm this completion.')
+          }
+          await assertConfirmedCompletion(linear, input, journal)
+          const run = await fops.readJson(pathutil.join(runDir, 'run.json'))
+          if (run?.status !== 'complete') Object.assign(receipt, await _finalizeRun(fops, { ...args, baseDir, runDir, finalCommentPosted: false }))
+          return receipt
         }
-        recordStep('journal', true, 'journal transition complete committed' + (linearBound ? ' with the fresh context digest' : ''))
-      } catch (error) {
-        return fail('journal', error, 'The Linear-side close completed; the journal transition was refused. Re-call close_node: the Linear steps are idempotent and only the journal step remains. The node is NOT marked done locally until it succeeds.')
+        const expectedStatus = journal.status
+        const verifyEvidence = async () => {
+          const acceptance = await loadAcceptance(fops, runDir)
+          if (acceptance?.receiptHash !== journal.receipts[0]
+            || await hashFile(fops, pathutil.resolveInside(runDir, acceptance.artifact.path)) !== journal.receipts[1]) {
+            throw new Error('The accepted evidence changed while awaiting Linear completion.')
+          }
+          if (journal.completionManifestDigest) {
+            const run = await fops.readJson(pathutil.join(runDir, 'run.json'))
+            const root = pathutil.resolveInside(pathutil.resolveInside(baseDir, run?.outputRoot || run?.config?.outputRoot || 'outputs'), projectId)
+            const manifestPath = pathutil.join(root, 'MANIFEST.json')
+            if (await hashFile(fops, manifestPath) !== journal.completionManifestDigest) throw new Error('The pending publication manifest changed.')
+            const manifest = await fops.readJson(manifestPath)
+            for (const file of manifest.entries) {
+              if (await hashFile(fops, pathutil.resolveInside(root, file.path)) !== file.hash) throw new Error('The pending publication file changed: ' + file.path)
+            }
+          }
+          return acceptance
+        }
+        const updateProjection = async (patch, runId) => projectstate.mutateState(fops, baseDir, projectId, plan.plan, (state) => {
+          const current = state.nodes?.[nodeId]
+          if (current?.status !== expectedStatus || current.completionId !== result.completionId || current.issueId !== input.issueId
+            || current.runDir !== journal.runDir || current.nodeRevision !== journal.nodeRevision
+            || state.project?.completionAuthority !== 'linear'
+            || state.project.linearProjectId !== loaded.state.project.linearProjectId
+            || (nodeId === plan.plan.integrationId && state.integration?.inputDigest !== loaded.state.integration?.inputDigest)) {
+            throw new Error('COMPLETION_STALE: the node was reopened or rebound before Linear synchronization.')
+          }
+          if (patch) Object.assign(current, patch)
+          if (patch?.projectionStatus === 'confirmed') {
+            current.status = 'done'
+            current.runStatus = 'complete'
+            if (current.completionManifestDigest) {
+              state.integration.lastKnownGood = { manifestDigest: current.completionManifestDigest,
+                inputDigest: state.integration.inputDigest, runId, publishedAt: new Date().toISOString() }
+            }
+            releaseCompletedHolds(state, nodeId)
+          }
+        }, plan.artifactRoot, { requireVersion: true })
+        const planDigest = core.validatePlan(plan.plan).digest
+        const checkProjection = async () => {
+          const approved = await projectstate.loadPlan(fops, baseDir, projectId, plan.artifactRoot)
+          if (!approved.ok || approved.plan.revision !== plan.plan.revision || core.validatePlan(approved.plan).digest !== planDigest) {
+            throw new Error('The approved plan changed during Linear synchronization.')
+          }
+          const current = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)
+          const node = current.state?.nodes?.[nodeId]
+          if (node?.status !== expectedStatus || node.completionId !== result.completionId || node.issueId !== input.issueId
+            || node.runDir !== journal.runDir || current.state.project?.linearProjectId !== loaded.state.project?.linearProjectId) {
+            throw new Error('COMPLETION_STALE: the node was reopened or rebound during Linear synchronization.')
+          }
+          return node
+        }
+        let step = 'context-read'
+        try {
+          await checkProjection()
+          await verifyEvidence()
+          let live = await readCompletionContext(linear, input)
+          const replay = journal.projectionContextDigest === live.digest && live.context.status === 'done'
+          if (live.digest !== args.contextDigest) throw new Error('Current Node Context changed. Read it and explicitly pass its latest digest to retry.')
+          if (!replay) {
+            step = 'context-update'
+            const done = core.normalizeContextState({ ...live.context, ...args.doneContext, watermark: live.context.watermark, nodeId, status: 'done' })
+            const targetDigest = core.contextBlockDigest(done)
+            await updateProjection({ projectionContextDigest: targetDigest })
+            if (targetDigest !== live.digest) {
+              const updated = await linear.updateNodeContext({ ...input, state: done, expectedContextDigest: live.digest, beforeWrite: async () => {
+                await checkProjection()
+                const current = await readCompletionContext(linear, input)
+                if (current.digest !== live.digest) throw new Error('The Linear context changed before writing Done.')
+              }, reason: 'Complete AutoResearch node ' + nodeId })
+              if (!updated?.ok || updated.contextDigest !== targetDigest) throw new Error('Linear did not confirm the intended context digest.')
+            }
+            live = { ...live, digest: targetDigest }
+          }
+          receipt.steps.push({ step: 'context-update', ok: true })
+          const verifyLive = async () => {
+            await checkProjection()
+            const current = await readCompletionContext(linear, input)
+            if (current.digest !== live.digest) throw new Error('The synchronized Linear context changed. Read it again before resuming projection.')
+          }
+          step = 'evidence'
+          await verifyLive()
+          const acceptance = await verifyEvidence()
+          const event = core.makeEvidenceEvent({ projectId, nodeId, type: 'project-republished', summary: 'Completed AutoResearch node ' + nodeId + ' (' + result.completionId + ').', at: acceptance.issuedAt })
+          const evidence = await linear.postEvidenceEvent({ ...input, type: event.type, summary: event.summary, at: event.at, beforeWrite: verifyLive })
+          if (!evidence?.ok) throw new Error('Linear evidence event was not confirmed.')
+          receipt.steps.push({ step, ok: true })
+          step = 'close-comment'
+          await verifyLive()
+          const marker = core.CLOSE_COMMENT_MARKER_PREFIX + result.completionId
+          const comment = await linear.createComment({ ...input, body: (args.commentBody || 'Completed AutoResearch node ' + nodeId + '.') + '\n\nMarker: ' + marker, idempotencyMarker: marker, beforeWrite: verifyLive })
+          if (!comment?.ok || comment.success === false) throw new Error('Linear close comment was not confirmed.')
+          receipt.steps.push({ step, ok: true })
+          step = 'issue-state'
+          await verifyLive()
+          await verifyEvidence()
+          const verifyInputs = async () => {
+            if (nodeId !== plan.plan.integrationId) return
+            const latest = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)
+            const verified = await readIntegrationInputs(fops, baseDir, plan.plan, latest.state, { linear, exec })
+            if (!verified.digest || verified.digest !== latest.state?.integration?.inputDigest
+              || verified.digest !== loaded.state.integration.inputDigest) throw new Error('Verified integration inputs changed during Linear completion.')
+          }
+          await verifyInputs()
+          const projected = await linear.updateIssueState({ ...input, stateId: args.stateId, stateName: args.stateName || 'Done', requireCompleted: true, beforeWrite: verifyLive })
+          if (!projected?.ok || projected.success === false) throw new Error('Linear issue Done was not confirmed.')
+          receipt.steps.push({ step, ok: true })
+          step = 'projection-commit'
+          await verifyLive()
+          const readback = await assertConfirmedCompletion(linear, input, { projectionContextDigest: live.digest })
+          await verifyEvidence()
+          await verifyInputs()
+          const run = await fops.readJson(pathutil.join(runDir, 'run.json'))
+          const confirmed = await updateProjection({ projectionStatus: 'confirmed', contextDigest: live.digest,
+            linearState: readback.issue.state || projected.state || 'Done' }, run?.issueId || pathutil.basename(runDir))
+          receipt.journal = { ...journal, ...confirmed.state.nodes[nodeId] }
+          receipt.journalSync = receipt.journal
+          Object.assign(receipt, await _finalizeRun(fops, { ...args, baseDir, runDir, finalCommentPosted: false }))
+          receipt.linear = { status: 'confirmed', contextDigest: live.digest, issueState: projected.state ?? 'Done', commentId: comment.commentId ?? null, commentMarker: marker, evidenceEventDigest: evidence.event?.digest ?? event.digest }
+        } catch (error) {
+          receipt.steps.push({ step, ok: false, detail: error.message })
+          receipt.ok = false
+          receipt.linear = { status: 'pending', step, error: error.message, instruction: 'Read the current Linear context and retry close_node for this run.' }
+        }
+        return receipt
+      } finally {
+        activeCompletions.delete(key)
       }
-      receipt.receiptDigest = closeDigest || core.sha256Text(core.stableStringify({ kind: 'close-receipt', projectId, nodeId, runDir: completion.runDir, receipts: completion.receipts }))
-      return receipt
     })
 
-    // ── 19. project_status (with spec-block drift + Linear fallback) ───────
+    // ── 19. project_status (with spec-block drift and fresh completion) ───────
 
-    tool('autoresearch_project_status', "Reconcile the approved canonical plan.json, the state.json journal, Linear issues (optional) and local runs for one AutoResearch project. Read-only for the plan; the only mutation is the explicit per-node comment-id cursor advance (idempotent). Reports drift — including generated-spec-block drift and the deterministic Linear-state fallback source — and never rewrites the plan. It also returns the project's one tracked source inventory (`sources`: master/companion deliverables, declared templates, accepted TeX sections, each physical file listed exactly once, with hashes and locations) so document versions are read centrally instead of from per-node run directories.", null, async (args, exec) => {
+    tool('autoresearch_project_status', "Reconcile the approved canonical plan.json, the state.json journal, Linear issues (optional) and local runs for one AutoResearch project. Read-only for the plan; the only mutation is the explicit per-node comment-id cursor advance (idempotent). Reports generated-spec-block drift and unconfirmed Linear completion, and never rewrites the plan. It also returns the project's one tracked source inventory (`sources`: master/companion deliverables, declared templates, accepted TeX sections, each physical file listed exactly once, with hashes and locations) so document versions are read centrally instead of from per-node run directories.", null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -11620,14 +11935,19 @@ const ORCHESTRATOR_PLUGIN = {
       if (!plan.ok) return { ok: false, projectId, error: plan.error, artifactRoot: cfg.artifactRoot }
       const loaded = await projectstate.loadState(fops, baseDir, projectId, plan.plan, cfg.artifactRoot)
       let { state } = loaded
+      if (!state) return { ok: false, projectId, error: 'PROJECT_STATE_INVALID', path: loaded.path, errors: loaded.errors }
       const cursorAdvanced = {}
       if (util.isPlainObject(args.cursor) && Object.keys(args.cursor).length > 0) {
         for (const [nodeId, ids] of Object.entries(args.cursor)) {
           cursorAdvanced[nodeId] = await projectstate.advanceCommentCursor(fops, baseDir, projectId, nodeId, ids, cfg.artifactRoot)
         }
-        state = (await projectstate.loadState(fops, baseDir, projectId, plan.plan, cfg.artifactRoot)).state
+        const refreshed = await projectstate.loadState(fops, baseDir, projectId, plan.plan, cfg.artifactRoot)
+        if (!refreshed.state) return { ok: false, projectId, error: 'PROJECT_STATE_INVALID', path: refreshed.path, errors: refreshed.errors }
+        state = refreshed.state
       }
-      const reconciliation = await projectstate.reconcile(fops, baseDir, plan.plan, state, args.linearIssues)
+      const completion = await confirmedCompletions(state, { linear: ctx.get('autoresearchLinear'), exec, baseDir, projectId },
+        plan.plan.nodes.map(({ id }) => id))
+      const reconciliation = await projectstate.reconcile(fops, baseDir, plan.plan, state, args.linearIssues, completion)
       const matched = projectstate.matchIssuesByMarker(plan.plan.projectId, args.linearIssues, state.project?.linearProjectId)
       const rows = []
       for (const row of reconciliation.nodes) {
@@ -11641,13 +11961,14 @@ const ORCHESTRATOR_PLUGIN = {
       const backtrackingSummary = core.backtrackingBudgetSummary(backtrackingFiles.requests)
       const reopenKeys = new Set((Array.isArray(backtrackingCache.reopens) ? backtrackingCache.reopens : []).map((entry) => entry?.dedupeKey).filter(Boolean))
       const upstreamRequests = backtrackingFiles.requests.filter((request) => core.validUpstreamAttributionRequest(request))
-      const openReopens = upstreamRequests.filter((request) => state.nodes?.[request.upstreamAttribution.upstreamNodeId]?.status !== 'done')
+      const openReopens = upstreamRequests.filter((request) => !isCompleted(state, request.upstreamAttribution.upstreamNodeId, completion.ids))
       const integrationEpoch = Number(state.integration?.epoch) || 0
       const orphans = upstreamRequests.filter((request) => state.nodes?.[request.upstreamAttribution.upstreamNodeId]?.status === 'done' && integrationEpoch <= Number(request.upstreamAttribution.epoch) && !reopenKeys.has(request.upstreamAttribution.key + '::' + request.upstreamAttribution.contextDigest))
       return {
         ok: true,
         projectId,
         planPath: plan.path,
+        completionAuthority: state.project.completionAuthority,
         stateMissing: loaded.missing,
         stateInvalid: loaded.invalid,
         cursorAdvanced,
@@ -11692,7 +12013,7 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 20. record_acceptance (plan §4.3) ──────────────────────────────────
 
-    tool('autoresearch_record_acceptance', 'Record a mechanical acceptance receipt for a contract-bound run. Every plan criterion must be accounted for (PASS/FAIL/WAIVED/NOT_APPLICABLE); waivers require a recorded user decision, rationale, scope, and plan revision. Extractor-backed expected categories must record count, bytes, and SHA-256 (zero required counts fail); command checks record command, cwd, exit code, and log hashes. Validation is dispatched from the node artifactFormat: TeX nodes run strict TeX validation (comment-aware static rules + latexmk build, never -f; a nonzero compiler exit cannot pass) — the scanner-derived declared needs are the source of truth, so a mismatch against a non-empty hand-filled contract declared list is a recorded warning (an empty declared category is not drift: the derived list is recorded once), not a failure — and record the accepted artifact { path, format, sha256 } plus the verified finalBuild record (sourcePath/sourceHash/flsPath/flsHash, PDF pair when present) bound to the RUN-DIRECTORY artifacts the coordinator accepted. The verification build itself runs in owned scratch, never overwrites those artifacts, and is recorded separately as verificationBuild ({pdfHash, logHash, flsHash, exitCode, sourceDateEpoch?}); a clean-slate exit-12 bibtex build is retried once and the retried exit codes are recorded. Returns the complete receipt including the full 64-hex receiptHash (never a truncated identifier). When the project exposes a TeX source, the exposed master\'s local inputs and labels must resolve before acceptance. Markdown/non-TeX nodes pass on the accepted artifact\'s existence, path safety, and hash (plus explicit deliverable checks) with no TeX requirement. Writes acceptance.json and mechanically derives node-output.json (the contribution ledger, idempotent on same-hash replay).', null, async (args, exec) => {
+    tool('autoresearch_record_acceptance', 'Record a mechanical acceptance receipt for a contract-bound run. Every plan criterion must be accounted for (PASS/FAIL/WAIVED/NOT_APPLICABLE); waivers require a recorded user decision, rationale, scope, and plan revision. Extractor-backed expected categories must record count, bytes, and SHA-256 (zero required counts fail); command checks record command, cwd, exit code, and log hashes. Validation is dispatched from the node artifactFormat: TeX nodes run strict TeX validation (comment-aware static rules + latexmk build, never -f; a nonzero compiler exit cannot pass) — the scanner-derived declared needs are the source of truth, so a mismatch against a non-empty hand-filled contract declared list is a recorded warning (an empty declared category is not drift: the derived list is recorded once), not a failure — and record the accepted artifact { path, format, sha256 } plus the finalBuilds lineage for each exposed TeX PDF or rebuildable master, produced by autoresearch_render_preview. Acceptance validation runs independently in owned scratch, never overwrites the preview build products, and is recorded separately as verificationBuild ({pdfHash, logHash, flsHash, exitCode, sourceDateEpoch?}); a clean-slate exit-12 bibtex build is retried once and the retried exit codes are recorded. Returns the complete receipt including the full 64-hex receiptHash (never a truncated identifier). When the project exposes a TeX source, the exposed master\'s local inputs and labels must resolve before acceptance. Markdown/non-TeX nodes pass on the accepted artifact\'s existence, path safety, and hash (plus explicit deliverable checks) with no TeX requirement. Writes acceptance.json and mechanically derives node-output.json (the contribution ledger, idempotent on same-hash replay).', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -11788,14 +12109,27 @@ const ORCHESTRATOR_PLUGIN = {
         throw new Error('nodeRevision mismatch: the journal entry for node ' + contract.nodeId + ' is at revision ' + journalRevision + ' but the caller supplied ' + suppliedRevision + ' (plan §8.3). The rule: a superseding acceptance for revision N must be recorded at nodeRevision N; same revision, new receipt supersedes the previous one. Re-read the journal (autoresearch_project_status) and pass nodeRevision ' + journalRevision + '.')
       }
       const nodeRevisionValue = suppliedRevision ?? journalRevision ?? 1
-      // Plan WS4 (v8): record the verified final build (TeX only) so the
-      // publish-time rebuildable: true branch can re-verify it. This binds to
-      // the RUN-DIRECTORY artifacts the coordinator accepted: the acceptance
-      // verification build runs in its own scratch dir and never writes here
-      // (issue §6), so these hashes describe the coordinator's own bytes.
-      const finalBuild = contract.artifactFormat === 'tex' ? await captureFinalBuild(fops, runDir, planForUsability) : null
+      const finalBuilds = []
+      if (contract.artifactFormat === 'tex' && planForUsability && contract.nodeId === (planForUsability.integrationId ?? 'integration')) {
+        const pc = core.projectContract(planForUsability)
+        const deliverablePaths = (pc.deliverables ?? []).map(deliverableEntryPath).filter(Boolean)
+        const projectRunDirs = await projectSourceRunDirs(fops, baseDir, contractFile, runDir)
+        const roots = texProjectRoots(baseDir, runDir, projectRunDirs.slice(1))
+        const requiredSources = await requiredTexBuilds(fops, roots, deliverablePaths, pc.rebuildable === true)
+        for (const sourcePath of requiredSources) {
+          try {
+            const snapshot = await snapshotTexInputs(fops, baseDir, runDir, roots, sourcePath)
+            const build = await fops.readJson(texBuildRecordPath(runDir, sourcePath))
+            const problems = await texBuildProblems(fops, runDir, sourcePath, build, snapshot, { sourceDateEpoch: planApprovalEpoch(contract), roots, baseDir })
+            if (problems.length) throw new Error(problems.join('; '))
+            finalBuilds.push(build)
+          } catch (error) {
+            throw new Error('Cannot accept TeX deliverable ' + sourcePath + ': ' + error.message + '. Run autoresearch_render_preview with mainFile ' + JSON.stringify(sourcePath) + ', review the resulting PDF, then re-record acceptance.')
+          }
+        }
+      }
       // The acceptance tool's own strict-build evidence, recorded SEPARATELY
-      // from finalBuild. The two legitimately differ (different
+      // from finalBuilds. The two legitimately differ (different
       // SOURCE_DATE_EPOCH, scratch build products) and must never be
       // substituted for one another (issue §6).
       const verificationBuild = tex && tex.compiled === true
@@ -11822,7 +12156,7 @@ const ORCHESTRATOR_PLUGIN = {
         tex,
         outputHash,
         artifactPath: outputName,
-        finalBuild,
+        finalBuilds,
         verificationBuild,
         nodeRevision: nodeRevisionValue,
         derivedDeclared,
@@ -12019,7 +12353,7 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 24. integration_preflight (plan §4.4) ──────────────────────────────
 
-    tool('autoresearch_integration_preflight', 'Compute the integration input digest from the project contract and every current node contract/output/acceptance hash, classify preflight findings (editorial stays local; substantive/conflict reopen the owning node; scope blocks for user review), and advance the integration state machine.', null, async (args, exec) => {
+    tool('autoresearch_integration_preflight', 'Verify every upstream node against its current approved contract, journal receipts and artifact bytes. Classify findings and persist the integration input digest only when all upstream evidence is current and all blocking findings are resolved.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -12028,46 +12362,27 @@ const ORCHESTRATOR_PLUGIN = {
       const plan = await projectstate.loadPlan(fops, baseDir, projectId, cfg.artifactRoot)
       if (!plan.ok) return { ok: false, projectId, error: plan.error }
       const validation = core.validatePlan(plan.plan)
-      const project = core.projectContract(plan.plan)
-      const inputDigest = core.computeInputDigest(project, args.nodeStates)
-      const classified = (Array.isArray(args.findings) ? args.findings : []).map((finding) => core.classifyPreflightFinding(finding, plan.plan))
-      const hasBlocking = classified.some((finding) => ['substantive', 'conflict', 'scope'].includes(finding.classification))
-      const current = typeof args.currentState === 'string' && args.currentState ? args.currentState : 'waiting_for_nodes'
-      // Readiness is derived from the project state journal: every non-integration
-      // node must be status 'done' AND carry non-empty contract/output/acceptance
-      // hashes in the supplied nodeStates (hashes bind the input digest only; the
-      // journal is the authoritative completion gate).
-      const loadedState = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot ?? cfg.artifactRoot)
-      const journal = util.isPlainObject(loadedState) && util.isPlainObject(loadedState.state) ? loadedState.state : {}
-      const allReady = preflightReadyNodes(plan.plan, journal, args.nodeStates)
-      let transition = { next: current, allowed: true }
-      if (allReady && current === 'waiting_for_nodes') {
-        transition = core.integrationStateMachine(current, 'all-nodes-ready')
-      }
-      if (hasBlocking && transition.allowed) {
+      if (!validation.ok) return { ok: false, projectId, errors: validation.errors }
+      const loadedState = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot)
+      if (loadedState.health !== 'valid') return { ok: false, projectId, errors: ['A valid project journal is required.', ...loadedState.errors] }
+      const verified = await readIntegrationInputs(fops, baseDir, plan.plan, loadedState.state, { linear: ctx.get('autoresearchLinear'), exec })
+      const inputDigest = verified.digest
+      const classified = (args.findings ?? []).map((finding) => core.classifyPreflightFinding(finding, plan.plan))
+      const blocking = classified.filter((finding) => ['substantive', 'conflict', 'scope'].includes(finding.classification))
+      const allReady = inputDigest !== null
+      const current = args.currentState || 'waiting_for_nodes'
+      let transition = { next: allReady ? current : 'waiting_for_nodes', allowed: true }
+      if (allReady && current === 'waiting_for_nodes') transition = core.integrationStateMachine(current, 'all-nodes-ready')
+      if (allReady && blocking.length > 0 && transition.allowed) {
         transition = core.integrationStateMachine(transition.next, 'blocking-findings')
-      } else if (!hasBlocking && current === 'blocked_on_revisions' && transition.allowed) {
+      } else if (allReady && current === 'blocked_on_revisions' && transition.allowed) {
         transition = core.integrationStateMachine(transition.next, 'revisions-complete')
       }
-      const blocking = classified.filter((finding) => ['substantive', 'conflict', 'scope'].includes(finding.classification))
-      // Plan §8.1 producer (issue §8.1(1)): a successful integration preflight
-      // is the moment the CURRENT integration input digest is known, so persist
-      // it in the project journal through the one state writer (mutateState).
-      // The mutation preserves every other integration field (epoch, phase,
-      // lastKnownGood, feedback pointers) and never bumps the epoch or the
-      // phase: a transition refusal does not change that the digest is current.
-      // An exact replay writes the same digest again (CAS-safe, no material
-      // change); finalize reads the persisted value when its argument is
-      // omitted and fails closed when a supplied digest disagrees.
-      let persistedInputDigest = null
-      if (validation.ok) {
-        await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (fresh) => {
-          const integration = { ...(util.isPlainObject(fresh.integration) ? fresh.integration : {}) }
-          integration.inputDigest = inputDigest
-          fresh.integration = integration
-        }, plan.artifactRoot ?? cfg.artifactRoot)
-        persistedInputDigest = inputDigest
-      }
+      const persistedInputDigest = allReady && blocking.length === 0 && transition.allowed ? inputDigest : null
+      await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (fresh) => {
+        if (integrationEvidenceFence(plan.plan, fresh) !== verified.fence) throw new Error('Upstream nodes changed while verifying integration inputs. Re-run integration preflight.')
+        fresh.integration = { ...fresh.integration, inputDigest: persistedInputDigest }
+      }, plan.artifactRoot)
       return {
         ok: true,
         projectId,
@@ -12080,8 +12395,9 @@ const ORCHESTRATOR_PLUGIN = {
         allNodesReady: allReady,
         findings: classified,
         blockingFindings: blocking,
-        instruction: blocking.length > 0
-          ? 'Blocking findings: route substantive/conflict findings back to the owning node via autoresearch_revision_request; scope findings need a user decision or a plan revision. The current input digest is persisted in the journal (state.integration.inputDigest) and finalize reads it.'
+        readinessProblems: verified.problems,
+        instruction: !allReady ? 'Complete the current upstream runs listed in readinessProblems before integrating.' : blocking.length > 0
+          ? 'Blocking findings: route substantive/conflict findings back to the owning node via autoresearch_revision_request; scope findings need a user decision or a plan revision. Run integration preflight again after resolving all blocking findings.'
           : 'No blocking findings: the integration editor may draft (phase drafting). The current input digest is persisted in the journal (state.integration.inputDigest) and finalize reads it.',
       }
     })
@@ -12095,7 +12411,7 @@ const ORCHESTRATOR_PLUGIN = {
       if (Array.isArray(args.attributions) && args.attributions.length > 0) {
         const projectConfig = await config.loadProjectConfig(fops, baseDir, { presetConfigPath: PRESET_CONFIG_PATH })
         const promptOverrides = ['research_critic', 'research_judge'].filter((role) => typeof projectConfig.roleProfiles?.[role]?.promptFile === 'string' && projectConfig.roleProfiles[role].promptFile.trim())
-        const decision = await evaluateUpstreamBacktracking(fops, baseDir, args, projectConfig.backtracking)
+        const decision = await evaluateUpstreamBacktracking(fops, baseDir, args, projectConfig.backtracking, { exec, linear: ctx.get('autoresearchLinear') })
         decision.promptOverrides = promptOverrides
         if (decision.decision !== 'reopen') {
           return {
@@ -12321,6 +12637,7 @@ const ORCHESTRATOR_PLUGIN = {
       const validation = core.validatePlan(plan.plan)
       if (!validation.ok) return { ok: false, projectId, error: 'approved plan is invalid: ' + validation.errors.join('; ') }
       const loaded = await projectstate.loadState(fops, baseDir, projectId, plan.plan, plan.artifactRoot ?? root.relativeRoot)
+      if (loaded.health !== 'valid') return { ok: false, projectId, error: loaded.errors.join('; ') || 'A valid project journal is required.' }
       const state = loaded.state
       const dir = feedbackDir(baseDir, projectId, plan.artifactRoot)
       const feedback = await readFeedbackByDigest(fops, dir, feedbackId)
@@ -12340,7 +12657,15 @@ const ORCHESTRATOR_PLUGIN = {
         const value = await fops.readJson(pathutil.resolveInside(requestsDir, entry.name))
         if (util.isPlainObject(value) && (value.triageDigest === feedback.triageDigest || value.feedbackDigest === feedback.digest)) linkedRequests.push(value)
       }
-      const journal = util.isPlainObject(state.nodes) ? state.nodes : {}
+      const integrationId = plan.plan.integrationId
+      const required = [...new Set([...triage.targetNodeIds, integrationId])]
+      const confirmation = await confirmedCompletions(state, { exec, baseDir, projectId, linear: ctx.get('autoresearchLinear') }, required)
+      const unconfirmed = triage.targetNodeIds.filter((id) => !isCompleted(state, id, confirmation.ids))
+      if (unconfirmed.length) {
+        const failures = unconfirmed.map((id) => 'node ' + id + ' is not done: ' + (confirmation.errors[id] || 'requires current completion without causal holds'))
+        return { ok: false, projectId, error: 'feedback-resolution check failed: ' + failures.join('; '), failures }
+      }
+      const journal = state.nodes
       const acceptances = {}
       for (const nodeId of triage.targetNodeIds) {
         const entry = journal[nodeId]
@@ -12357,8 +12682,12 @@ const ORCHESTRATOR_PLUGIN = {
           projectId,
           error: 'feedback-resolution check failed: ' + check.failures.join('; '),
           failures: check.failures,
-          instruction: 'The normal gates must pass first: fresh node acceptance (autoresearch_record_acceptance), current contribution ledgers, integration coverage validation, strict build and visual verification, then a successful republish (autoresearch_finalize_run). The previous publication remains the last-known-good until the replacement commits.',
+          instruction: 'The normal gates must pass first: fresh node acceptance (autoresearch_record_acceptance), current contribution ledgers, integration coverage validation, strict build and visual verification, then a successful republish (autoresearch_close_node). The previous publication remains the last-known-good until the replacement commits.',
         }
+      }
+      if (!isCompleted(state, integrationId, confirmation.ids) || inputDigest !== lkg?.inputDigest
+        || (state.project.completionAuthority === 'linear' && journal[integrationId].completionManifestDigest !== lkg?.manifestDigest)) {
+        return { ok: false, projectId, error: 'Feedback closure requires the current confirmed integration publication and matching input digest.' }
       }
       const receiptHashes = triage.targetNodeIds
         .map((id) => (Array.isArray(journal[id]?.receipts) ? journal[id].receipts[0] : ''))
@@ -12396,16 +12725,15 @@ const ORCHESTRATOR_PLUGIN = {
         pointers.push(entry)
       }
       if (!pointers.some((entry) => entry?.feedbackId === resolved.digest)) pointers.push({ feedbackId: resolved.digest, status: 'resolved' })
-      integration.feedback = pointers
-      state.integration = integration
-      // `pointers` was derived from reads of the SAME state this write persists,
-      // so the mutation is a pure assignment re-applied to a freshly read journal.
       const closed = await projectstate.mutateState(fops, baseDir, projectId, plan.plan, (fresh) => {
+        if (core.digestOf(fresh.integration) !== core.digestOf(state.integration)
+          || required.some((id) => core.digestOf(fresh.nodes[id]) !== core.digestOf(state.nodes[id]))) {
+          throw new Error('The integration or its accepted nodes changed during feedback closure. Re-read and retry.')
+        }
         fresh.integration = { ...(util.isPlainObject(fresh.integration) ? fresh.integration : {}), feedback: pointers }
       }, plan.artifactRoot ?? root.relativeRoot)
       // Downstream fields read the state the WRITE settled on, not the snapshot
       // this handler loaded before it.
-      const integrationId = plan.plan.integrationId ?? 'integration'
       const integrationNode = util.isPlainObject(closed.state.nodes?.[integrationId]) ? closed.state.nodes[integrationId] : {}
       const event = core.republishedEvidenceEvent({ projectId, integrationNodeId: integrationId, feedback: resolved, closure, at: resolvedAt })
       return {
@@ -12417,7 +12745,7 @@ const ORCHESTRATOR_PLUGIN = {
         integrationNodeId: integrationId,
         integrationIssueId: typeof integrationNode.issueId === 'string' ? integrationNode.issueId : '',
         event,
-        instruction: 'Post the one concise project-republished event: linear_post_evidence_event(projectId, issueId=' + (integrationNode.issueId || '<integration issue id>') + ', nodeId="' + integrationId + '", type/summary/evidence/at from the returned event). Update every affected Linear context (re-claim through linear_project_node; set the integration nextAction to the done state via linear_update_node_context with a fresh contextDigest). The replacement publication is now the current output.',
+        instruction: 'Post the one concise project-republished event: linear_post_evidence_event(projectId, issueId=' + (integrationNode.issueId || '<integration issue id>') + ', nodeId="' + integrationId + '", type/summary/evidence/at from the returned event). Leave the context written by autoresearch_close_node intact. The replacement publication is now the current output.',
       }
     })
 
@@ -12467,7 +12795,7 @@ const ORCHESTRATOR_PLUGIN = {
       const cfg = await config.loadProjectConfig(fops, baseDir, { presetConfigPath: PRESET_CONFIG_PATH })
       const plan = args.projectId ? await projectstate.loadPlan(fops, baseDir, args.projectId, cfg.artifactRoot) : null
       const project = plan?.ok ? core.projectContract(plan.plan) : null
-      const wordBudget = args.wordBudget ?? project?.finalWordBudget ?? null
+      const wordBudget = args.wordBudget ?? project?.wordBudget ?? null
       // Unified missing-source diagnostic (SOD #9): name the expected source,
       // list what is present, point at latexmk -C; never attempt a build.
       if (!finalTexExists) {
@@ -12680,7 +13008,7 @@ const ORCHESTRATOR_PLUGIN = {
 
     // ── 27b. render_preview (visual inspection: page images + page count) ───
 
-    tool('autoresearch_render_preview', 'Render the integration PDF to per-page PNG images for visual inspection and return the page count plus an optional page-budget check. Builds the PDF first (strict latexmk) when missing, rasterizes via pdftoppm → mutool → gs, and writes images under <runDir>/preview/. The integration editor reads these images with read_image to check page-limit overflow and formatting.', null, async (args, exec) => {
+    tool('autoresearch_render_preview', 'Render the integration PDF to per-page PNG images for visual inspection and return the page count plus an optional page-budget check. For a same-stem TeX master, builds with strict latexmk in the project context whenever the current build lineage is missing or stale. Materializes a PDF, portable recorder, and build record. Renders via pdftoppm → mutool → gs and writes images under <runDir>/preview/. The integration editor reads these images with read_image to check page-limit overflow and formatting.', null, async (args, exec) => {
       assertCoordinator(exec)
       if (subprocess === undefined) throw new Error('subprocess service unavailable; cannot render the PDF.')
       const baseDir = sessionBaseDir(exec, args)
@@ -12868,7 +13196,7 @@ const ORCHESTRATOR_PLUGIN = {
     })
 
     // ── dependency preflight (one concise report; canonical plan §5) ───────
-    tool('autoresearch_dependency_preflight', 'Coordinator-only, read-only dependency preflight: one concise report of what the next dispatch needs — model routes and judge panels (typed, fail-closed; a missing judge panel is a blocker, never a silent advisory downgrade), web provider selection (multiple usable providers is a named blocker — ambiguity is never resolved by degrading), TeX tooling + frozen templates + PDF rasterizer, bibliography declarations, image tooling for figure nodes, workspace scratch, confinement attestation status, and Linear delegation. Findings are closed-shape { severity, owner, blocked, missing, remediation }. This is tool output, not a persisted record.', null, async (args, exec) => {
+    tool('autoresearch_dependency_preflight', 'Coordinator-only, read-only dependency preflight: one concise report of what the next dispatch needs — model routes and judge panels (typed, fail-closed; a missing judge panel is a blocker, never a silent advisory downgrade), web readiness (registered providers plus seam credential readiness; provider selection stays host-owned), TeX tooling + frozen templates + PDF rasterizer, bibliography declarations, image tooling for figure nodes, workspace scratch, confinement attestation status, and Linear delegation. Findings are closed-shape { severity, owner, blocked, missing, remediation }. This is tool output, not a persisted record.', null, async (args, exec) => {
       assertCoordinator(exec)
       const baseDir = sessionBaseDir(exec, args)
       const fops = makeFops(baseDir, exec)
@@ -12956,24 +13284,18 @@ const ORCHESTRATOR_PLUGIN = {
         okLine('model routes', 'no plan scope (pass projectId or runDir to validate routes); availability: ' + availabilitySource)
       }
 
-      // ── 2. web provider selection (ambiguity ≠ missing) ──────────────────
+      // ── 2. web readiness (selection stays host-owned) ─────────────────────
       const externalResearch = cfg.externalResearch !== false
       if (!externalResearch) {
-        okLine('web provider selection', 'externalResearch=false; not required')
+        okLine('web search and fetch providers', 'externalResearch=false; not required')
       } else if (web === undefined) {
         findings.push(core.preflightFinding('blocker', 'harness', true, 'web service', 'web service is not mounted but externalResearch is enabled. Load a composition that provides the web service.'))
       } else {
-        // The host seam resolves an EXPLICITLY configured provider id before it
-        // ever considers cardinality, so a configured multi-provider deployment
-        // is healthy while a configured-but-missing id is not. Reporting counts
-        // here would invert both answers.
-        for (const [name, selection] of [
-          ['web-search provider', describeProviderSelection(web.searchProviders, readConfiguredProviderId(web, 'search'), 'web-search provider')],
-          ['web-fetch provider', describeProviderSelection(web.fetchProviders, readConfiguredProviderId(web, 'fetch'), 'web-fetch provider')],
-        ]) {
-          if (selection.unverifiable === true) findings.push(core.preflightFinding('warning', selection.owner, false, name, selection.message + ' [' + selection.code + ']'))
-          else if (selection.ok) okLine(name, selection.message)
-          else findings.push(core.preflightFinding('blocker', selection.owner, true, name, selection.message + ' [' + selection.code + ']'))
+        const readiness = await probeWebReadiness(web, { llmProviders: webRouteProviders(cfg) })
+        for (const capability of [readiness.search, readiness.fetch]) {
+          if (!capability.ok) findings.push(core.preflightFinding('blocker', 'harness', true, capability.label, capability.message + ' [' + readiness.code + ']'))
+          else if (!capability.ready) findings.push(core.preflightFinding('warning', 'harness', false, capability.label, capability.message))
+          else okLine(capability.label, capability.message)
         }
       }
 
@@ -13186,7 +13508,7 @@ export const createLibraries = {
     buildUpstreamContext,
     renderPriorOutputTaskInputs,
     resolveCurrentDependencyInputs,
-    preflightReadyNodes,
+    readIntegrationInputs,
     missingSourceDiagnostic,
     listPassTexCandidates,
     isTexSystemInput,
@@ -13211,7 +13533,6 @@ export const createLibraries = {
     isDenylistedRelPath,
     resolveGraphicsTargets,
     exposedSourceUsability,
-    captureFinalBuild,
     resolveIntegrationInputDigest,
     prepareContractBoundPublish,
     PUBLISH_RULES,
@@ -13226,8 +13547,7 @@ export const createLibraries = {
     preflightPublishEntries,
     preflightPublishDestination,
     readScanText,
-    readConfiguredProviderId,
-    describeProviderSelection,
+    probeWebReadiness,
     cleanupTempOwners,
     tempStagingName,
     TEMP_RETENTION_TTL_MS,

@@ -3,7 +3,7 @@ import * as core from '../src/autoresearch-core.mjs'
 
 const state = {
   kind: 'project-state', projectId: 'p', marker: 'm', createdAt: 'now', updatedAt: 'now',
-  project: { linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
+  project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
   nodes: { n: { status: 'todo', issueId: '', identifier: '', url: '', linearState: '', runDir: '', runStatus: '', currentStep: '', currentPass: null, hasFinal: false, finalCommentId: '', receipts: [], causalHolds: [], nodeRevision: 1, leaseId: '', failureReason: '', contextDigest: null, contextDigestAt: null, linearProjection: null, projectionStatus: 'none', updatedAt: '' } },
   commentCursors: {}, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError: '',
 }

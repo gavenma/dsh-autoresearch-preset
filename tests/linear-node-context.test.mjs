@@ -256,6 +256,14 @@ const richState = {
   assert.equal(core.contextBlockDigest(parsed.state), core.contextBlockDigest(richState), 'the digest is unchanged by the bullet token')
   assert.equal(core.renderContextBlock(parsed.state), rendered, 're-rendering restores the canonical `- ` form')
 
+  for (const state of [richState, { ...richState, evidenceRefs: [] }]) {
+    const escaped = core.renderContextBlock(state).replace(/^evidence-refs: (.*)$/m,
+      (_, refs) => 'evidence-refs: ' + refs.replace(/[\[\]]/g, '\\$&'))
+    const parsed = core.parseContextBlock(escaped)
+    assert.equal(parsed.ok, true, 'Linear may escape literal evidence JSON brackets')
+    assert.deepEqual(parsed.state, core.normalizeContextState(state))
+  }
+
   // Mixed tokens inside one block parse the same way: the gate is per line.
   const mixed = rendered.replace('- Status: In progress', '* Status: In progress').replace('- beta (meta: issue: ISS-9; relation: blocks): needs the base rate', '* beta (meta: issue: ISS-9; relation: blocks): needs the base rate')
   assert.notEqual(mixed, rendered, 'fixture sanity: two stored-form lines were rewritten')

@@ -157,7 +157,7 @@ const plan = canonicalPlan({
 assert.equal(core.validatePlan(plan).ok, true, 'fixture plan must validate: ' + core.validatePlan(plan).errors?.join('; '))
 const projectDir = path.join(baseDir, '.research-agent', 'projects', projectId)
 await write(projectDir, 'plan.json', JSON.stringify(plan, null, 2) + '\n')
-await write(projectDir, 'state.json', JSON.stringify(lib.projectstate.emptyState(plan), null, 2) + '\n')
+await write(projectDir, 'state.json', JSON.stringify(lib.projectstate.emptyState(plan, 'local'), null, 2) + '\n')
 const init = await initRun.execute({ projectId, nodeId: 'integration', issueId: 'REACCEPT-INT', issueTitle: 'integration', sourceType: 'local' }, exec)
 assert.equal(init.unbound, false, 'the run must bind to the node contract')
 const runDirAbs = path.join(baseDir, init.runDir)
@@ -244,11 +244,11 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   assert.equal(typeof resolveIntegrationInputDigest, 'function', 'the finalize consumer is a unit-testable helper')
   const persisted = 'a'.repeat(64)
   const supplied = 'b'.repeat(64)
-  assert.equal(resolveIntegrationInputDigest({}), '', 'no supplied and no persisted digest yields empty (nothing to record)')
+  assert.throws(() => resolveIntegrationInputDigest({}), /missing verified integration input digest/)
   assert.equal(resolveIntegrationInputDigest({ persisted }), persisted, 'the persisted journal digest is authoritative when the argument is omitted')
   assert.equal(resolveIntegrationInputDigest({ supplied, persisted: supplied }), supplied, 'an agreeing supplied digest is accepted')
-  assert.equal(resolveIntegrationInputDigest({ supplied }), supplied, 'with no persisted digest the supplied one is the only record')
-  assert.equal(resolveIntegrationInputDigest({ persisted: 'not-a-digest' }), '', 'a non-64-hex persisted value is not smuggled through')
+  assert.throws(() => resolveIntegrationInputDigest({ supplied }), /missing verified integration input digest/)
+  assert.throws(() => resolveIntegrationInputDigest({ persisted: 'not-a-digest' }), /missing verified integration input digest/)
   assert.throws(
     () => resolveIntegrationInputDigest({ supplied, persisted }),
     (error) => {
@@ -301,10 +301,11 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   assert.equal(core.validatePlan(planDoc).ok, true, 'digest-e2e plan must validate: ' + core.validatePlan(planDoc).errors?.join('; '))
   const e2eProjectDir = path.join(work, '.research-agent', 'projects', e2eProjectId)
   await write(e2eProjectDir, 'plan.json', JSON.stringify(planDoc, null, 2) + '\n')
-  await write(e2eProjectDir, 'state.json', JSON.stringify(lib.projectstate.emptyState(planDoc), null, 2) + '\n')
+  await write(e2eProjectDir, 'state.json', JSON.stringify(lib.projectstate.emptyState(planDoc, 'local'), null, 2) + '\n')
 
   const e2eRegistered = new Map()
   const e2eFs = {
+    async withPublishLock(_lockPath, task) { return await task() },
     async resolve(target) { return path.isAbsolute(target) ? target : path.resolve(work, target) },
     async stat(target) { try { await fs.access(target); return { version: 1 } } catch { return undefined } },
     async exists(target) { try { await fs.access(target); return true } catch { return false } },
@@ -353,7 +354,7 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   const sourceAccept = await invoke('autoresearch_record_acceptance', { runDir: sourceRun.runDir, criteria: [{ id: 'SRC-01', result: 'PASS' }] })
   assert.equal(sourceAccept.ok, true, JSON.stringify(sourceAccept.receipt?.warnings))
   const sourceFinal = await invoke('autoresearch_finalize_run', { runDir: sourceRun.runDir })
-  assert.equal(sourceFinal.journalSync.action, 'merged')
+  assert.equal(sourceFinal.journalSync.status, 'done')
 
   const intRun = await invoke('autoresearch_init_run', { projectId: e2eProjectId, nodeId: 'integration', issueId: 'DIGEST-INT', issueTitle: 'Assembly run', sourceType: 'local' })
   assert.equal(intRun.unbound, false)
@@ -361,17 +362,7 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   const intAccept = await invoke('autoresearch_record_acceptance', { runDir: intRun.runDir, criteria: [{ id: 'INT-01', result: 'PASS' }] })
   assert.equal(intAccept.ok, true)
 
-  // The preflight computes the digest AND (the producer half) persists it.
-  const sourceContract = JSON.parse(await fs.readFile(path.join(work, sourceRun.runDir, 'node-contract.json'), 'utf8'))
-  const preflight = await invoke('autoresearch_integration_preflight', {
-    projectId: e2eProjectId,
-    nodeStates: [{
-      nodeId: 'source',
-      contractDigest: sourceContract.contractDigest,
-      outputHash: sourceAccept.receipt.outputHash,
-      acceptanceHash: sourceAccept.receipt.receiptHash,
-    }],
-  })
+  const preflight = await invoke('autoresearch_integration_preflight', { projectId: e2eProjectId })
   assert.equal(preflight.ok, true)
   assert.ok(/^[0-9a-f]{64}$/.test(preflight.inputDigest), 'the preflight returns a complete input digest: ' + JSON.stringify(preflight.inputDigest))
   assert.equal(preflight.allNodesReady, true, 'the fixture makes the integration ready')
@@ -379,11 +370,6 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   assert.equal(stateAfterPreflight.integration.inputDigest, preflight.inputDigest, 'a successful preflight PERSISTS state.integration.inputDigest')
 
   // finalize omits the argument: the persisted digest is recorded in the LKG.
-  const finalized = await invoke('autoresearch_finalize_run', { runDir: intRun.runDir })
-  assert.equal(finalized.projectPublish.ok, true, JSON.stringify(finalized.projectPublish.errors))
-  assert.equal(finalized.projectPublish.lastKnownGood.inputDigest, preflight.inputDigest, 'finalize reads the persisted digest when the argument is omitted')
-  assert.equal(await fs.access(path.join(work, 'outputs', e2eProjectId, 'report.md')).then(() => true).catch(() => false), true)
-
   // A hand-carried digest that disagrees with the persisted value fails closed.
   const staleDigest = 'b'.repeat(64)
   let mismatch = null
@@ -397,12 +383,21 @@ assert.ok(/^[0-9a-f]{64}$/.test(receiptHashA), 'the receipt hash is complete')
   assert.match(mismatchMessage, new RegExp(preflight.inputDigest), 'the error names the persisted digest: ' + mismatchMessage)
   assert.match(mismatchMessage, /Re-run autoresearch_integration_preflight/, 'the error names the remedy: ' + mismatchMessage)
   const stateAfterMismatch = JSON.parse(await fs.readFile(path.join(e2eProjectDir, 'state.json'), 'utf8'))
-  assert.equal(stateAfterMismatch.integration.lastKnownGood.inputDigest, preflight.inputDigest, 'a rejected finalize leaves the recorded LKG digest unchanged')
+  assert.equal(stateAfterMismatch.integration.lastKnownGood ?? null, null)
 
-  // An agreeing supplied digest is accepted (the explicit fast path).
-  const agreeing = await invoke('autoresearch_finalize_run', { runDir: intRun.runDir, integrationInputDigest: preflight.inputDigest })
-  assert.equal(agreeing.projectPublish.ok, true, JSON.stringify(agreeing.projectPublish.errors))
-  assert.equal(agreeing.projectPublish.lastKnownGood.inputDigest, preflight.inputDigest)
+  // Actual upstream bytes remain authoritative after preflight.
+  const evidencePath = path.join(work, sourceRun.runDir, 'evidence.md')
+  const evidence = await fs.readFile(evidencePath)
+  await fs.appendFile(evidencePath, '\nchanged\n')
+  await assert.rejects(invoke('autoresearch_finalize_run', { runDir: intRun.runDir }), /accepted artifact or journal receipts are missing or stale/)
+  await fs.writeFile(evidencePath, evidence)
+
+  const finalized = await invoke('autoresearch_finalize_run', { runDir: intRun.runDir })
+  assert.equal(finalized.projectPublish.ok, true, JSON.stringify(finalized.projectPublish.errors))
+  const stateAfterFinalize = JSON.parse(await fs.readFile(path.join(e2eProjectDir, 'state.json'), 'utf8'))
+  assert.equal(stateAfterFinalize.integration.lastKnownGood.inputDigest, preflight.inputDigest)
+  assert.equal(await fs.readFile(path.join(work, 'outputs', e2eProjectId, 'report.md'), 'utf8'), '# Report\n\nAssembled from the evidence run.\n')
+
 }
 
 for (const dir of tempRoots) await fs.rm(dir, { recursive: true, force: true })

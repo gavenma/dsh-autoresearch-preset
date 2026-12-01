@@ -21,11 +21,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as adapters from '../src/harness-adapters.mjs'
-import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
+import { findDshAnchor } from './helpers/dsh-anchor.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-manifest.json'), 'utf8'))
-const { anchor, version, modules } = findRc2Anchor()
+const { anchor, version, modules } = findDshAnchor()
 assert.match(version, /^0\.2\./, 'these tests run against the installed 0.2.x harness')
 
 const linearBundle = await import(pathToFileURL(path.join(root, manifest.entries.linear)).href)

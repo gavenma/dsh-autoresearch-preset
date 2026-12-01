@@ -6,7 +6,6 @@ apply({
   get(name) {
     if (name !== 'web') return undefined
     return {
-      fetchProviders: new Map(),
       registerFetchProvider(provider) {
         registered = provider
         return () => {}
@@ -22,7 +21,6 @@ apply({
   get(name) {
     if (name !== 'web') return undefined
     return {
-      fetchProviders: {},
       registerFetchProvider() {
         registerCalls += 1
         const error = new Error('a web provider with id "research-http-pdf" is already registered')
@@ -37,8 +35,14 @@ assert.equal(registerCalls, 1)
 apply({
   get(name) {
     if (name !== 'web') return undefined
-    return { fetchProviders: new Map([['research-http-pdf', registered]]) }
+    return {
+      registerFetchProvider() {
+        registerCalls += 1
+        throw new Error('a web provider with id "research-http-pdf" is already registered')
+      },
+    }
   },
 }, {})
+assert.equal(registerCalls, 2, 'a message-only duplicate is reuse, not a mount failure')
 
 console.log('web fetch provider mount tests passed')

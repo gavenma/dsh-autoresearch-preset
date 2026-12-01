@@ -10,14 +10,14 @@
 //                         (process-notes.md) and one explicit diagnostic
 //                         mapping (audit/). No TeX anywhere.
 //   B. demo-webgpu-tex-pdf TeX project exposing ONLY the compiled PDF —
-//                         no synthetic source closure, no .fls requirement.
+//                         the recorder and preview evidence stay internal.
 //   C. demo-webgpu-tex-full TeX project exposing the source + PDF + bibs with
 //                         rebuildable: true — .fls closure + bibliography
 //                         union published, then rebuilt from a CLEAN copy of
 //                         the published folder to prove relocatability.
 //
-// For each run: the real init_run / record_acceptance / tex_final_check /
-// finalize_run tools drive the flow; artifacts are deterministic (the LLM
+// The real init, preview, acceptance, preflight, and close tools drive the
+// flow. Fixture sources are deterministic (the LLM
 // loop itself is covered by the role-runner, causal-mounted e2e, and the
 // live smokes). Collects per run: tool-call log, state.json, MANIFEST.json,
 // sorted output tree, and the hidden temp-retention summary.
@@ -73,9 +73,10 @@ const mount = (baseDir) => {
     async readText(target) { return await fs.readFile(target, 'utf8') },
     async writeText(target, content, options = {}) {
       await fs.mkdir(path.dirname(target), { recursive: true })
+      if (options.kind === 'replaceIfVersion' && (await this.stat(target))?.version !== options.version) throw new Error('stale test journal version')
       await fs.writeFile(target, content, options.kind === 'createIfAbsent' ? { flag: 'wx' } : undefined)
     },
-    async readBytes(target, maxBytes) {
+    async readBytes(target, _options, maxBytes) {
       const data = await fs.readFile(target)
       const copy = new Uint8Array(Math.min(data.length, maxBytes ?? data.length))
       copy.set(data.subarray(0, copy.length))
@@ -83,7 +84,12 @@ const mount = (baseDir) => {
     },
     async readJson(target) { try { return JSON.parse(await fs.readFile(target, 'utf8')) } catch { return undefined } },
     async writeJson(target, value) { await this.writeText(target, JSON.stringify(value, null, 2) + '\n') },
-    async stat(target) { try { return await fs.stat(target) } catch { return undefined } },
+    async stat(target) {
+      try {
+        const info = await fs.stat(target, { bigint: true })
+        return { type: info.isDirectory() ? 'directory' : 'file', size: Number(info.size), version: info.mtimeNs.toString() }
+      } catch { return undefined }
+    },
     async lstat(target) {
       try { const info = await fs.lstat(target); return { type: info.isSymbolicLink() ? 'symlink' : (info.isDirectory() ? 'directory' : 'file') } } catch { return undefined }
     },
@@ -111,8 +117,8 @@ const mount = (baseDir) => {
       if (!found) throw new Error('Executable not resolvable: ' + name)
       return found
     },
-    spawn({ argv, cwd }) {
-      const child = nodeSpawn(argv[0], argv.slice(1), { cwd: cwd ?? baseDir })
+    spawn({ argv, cwd, env }) {
+      const child = nodeSpawn(argv[0], argv.slice(1), { cwd: cwd ?? baseDir, env: { ...process.env, ...env } })
       const out = []
       const err = []
       child.stdout.on('data', (d) => out.push(d))
@@ -123,6 +129,8 @@ const mount = (baseDir) => {
       })
       return {
         done,
+        stdin: child.stdin,
+        stdout: child.stdout,
         collected: {
           stdout: { readFrom: async () => ({ text: Buffer.concat(out).toString('utf8') }) },
           stderr: { readFrom: async () => ({ text: Buffer.concat(err).toString('utf8') }) },
@@ -204,9 +212,9 @@ async function setupProject(baseDir, projectId, plan) {
   const projectDir = path.join(baseDir, '.research-agent', 'projects', projectId)
   await write(projectDir, 'plan.json', JSON.stringify(plan, null, 2) + '\n')
   const state = {
-    schemaVersion: 1, projectId, marker: projectId, createdAt: NOW, updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
-    integrationRevision: 1, nodes: {}, commentCursors: {}, lastError: '',
+    kind: 'project-state', projectId, marker: 'autoresearch-project:' + projectId, createdAt: NOW, updatedAt: NOW,
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
+    integrationRevision: 1, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, nodes: {}, commentCursors: {}, lastError: '',
   }
   for (const node of plan.nodes) {
     state.nodes[node.id] = { status: 'todo', issueId: '', identifier: '', url: '', linearState: '', runDir: '', runStatus: '', currentStep: '', currentPass: null, hasFinal: false, finalCommentId: '', receipts: [], updatedAt: NOW }
@@ -233,16 +241,26 @@ async function recordAcceptance(baseDir, runDir, criteria, log) {
   return result
 }
 
-async function finalizeRun(baseDir, runDir, log, label) {
-  const finalize = registered.get('autoresearch_finalize_run')
+async function runTool(baseDir, name, args, log) {
   const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } } } }
-  const result = await finalize.execute({ runDir, baseDir }, exec)
-  log.push({ tool: 'autoresearch_finalize_run', args: { runDir }, ok: true, label, projectPublish: result.projectPublish, journalSync: result.journalSync })
+  const result = await registered.get(name).execute(args, exec)
+  log.push({ tool: name, args, ok: result.ok ?? true })
   return result
 }
 
-function updateState(state, nodeId, patch) {
-  state.nodes[nodeId] = { ...state.nodes[nodeId], ...patch, updatedAt: new Date().toISOString() }
+async function closeNode(baseDir, projectId, nodeId, runDir, log) {
+  return await runTool(baseDir, 'autoresearch_close_node', { projectId, nodeId, runDir }, log)
+}
+
+async function integrationPreflight(baseDir, projectId, log) {
+  const result = await runTool(baseDir, 'autoresearch_integration_preflight', { projectId }, log)
+  assert.ok(result.ok && result.inputDigest, JSON.stringify(result))
+}
+
+async function preview(baseDir, runDir, mainFile, log) {
+  const result = await runTool(baseDir, 'autoresearch_render_preview', { runDir, mainFile }, log)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.ok(result.pageCount > 0)
 }
 
 // ── run A: markdown report + companion + audit mapping ──────────────────────
@@ -256,16 +274,16 @@ async function runA() {
   installTools()
 
   const plan = {
-    schemaVersion: 2, projectId: 'demo-webgpu-md', projectName: 'WebGPU adoption decision (Markdown report)',
+    kind: core.PLAN_KIND, projectId: 'demo-webgpu-md', projectName: 'WebGPU adoption decision (Markdown report)',
     approvedAt: NOW, revision: 1, integrationId: 'integration',
     projectContract: {
       goal: 'Decide whether to migrate the data-viz product from WebGL2 to WebGPU.',
-      exposurePolicyVersion: 1,
       deliverables: ['report.md', 'process-notes.md'],
+      rebuildable: false,
       diagnosticMappings: [{ sourcePath: 'acceptance.json', destinationPath: 'audit/acceptance-integration.json' }],
       acceptance: [{ id: 'PROJECT-01', text: 'Report answers all four brief success criteria.', required: true }],
       test: 'Check the four success-criteria sections and source list against briefs/demo-brief.md.',
-      finalWordBudget: 8000,
+      wordBudget: 8000,
     },
     nodes: [
       {
@@ -276,7 +294,7 @@ async function runA() {
         test: 'Grep the fragment for support percentages and source entries.',
         artifactFormat: 'markdown',
         outputContract: { artifactPath: 'analysis-fragment.md' },
-        budget: { numScouts: 1, numJudges: 2, maxPasses: 1, convergenceThreshold: 2 },
+        budget: { numScouts: 1, numJudges: core.JUDGE_QUORUM, maxPasses: 1, convergenceThreshold: 2 },
         dependsOn: [],
       },
       {
@@ -293,11 +311,8 @@ async function runA() {
     ],
   }
   const log = []
-  const { projectDir, state } = await setupProject(baseDir, plan.projectId, plan)
+  const { projectDir } = await setupProject(baseDir, plan.projectId, plan)
   const initA = await initNode(baseDir, plan.projectId, 'analysis', 'MD-AN-01', log)
-  const initI = await initNode(baseDir, plan.projectId, 'integration', 'MD-INT-01', log)
-  updateState(state, 'analysis', { issueId: 'MD-AN-01', runDir: initA.runDir })
-  updateState(state, 'integration', { issueId: 'MD-INT-01', runDir: initI.runDir })
 
   // Analysis node artifacts (deterministic stand-ins for the role loop).
   const aRun = path.join(baseDir, initA.runDir)
@@ -305,8 +320,9 @@ async function runA() {
   await write(aRun, 'pass_00/A.md', '# Analysis draft\n\nSupport and cost figures per evidence brief.\n')
   await write(aRun, 'analysis-fragment.md', '# Analysis\n\nBrowser support: desktop Chrome/Edge 100% since 2024; Firefox partial; Safari requires 26+. Integrated-GPU fallback covers ~15% of corporate fleet per brief context. Migration cost: 2.5-4 engineer-quarters staged (compute-shader port first).\n\nSources: W3C WebGPU 1.0 TR; browser status trackers (see report).\n')
   await recordAcceptance(baseDir, initA.runDir, [{ id: 'AN-01', result: 'PASS' }], log)
-  updateState(state, 'analysis', { status: 'done', runStatus: 'complete', hasFinal: true, receipts: ['acceptance', 'output', 'acceptance.json'] })
-  await write(projectDir, 'state.json', JSON.stringify(state, null, 2) + '\n')
+  await closeNode(baseDir, plan.projectId, 'analysis', initA.runDir, log)
+  await integrationPreflight(baseDir, plan.projectId, log)
+  const initI = await initNode(baseDir, plan.projectId, 'integration', 'MD-INT-01', log)
 
   // Integration node: the report + the requested companion, staged in the
   // integration run dir BEFORE acceptance (the v8 companion rule).
@@ -349,7 +365,7 @@ one quarter of headroom.
   await write(iRun, 'process-notes.md', '# Process notes\n\n- Evidence phase locked the browser-support numbers against the brief.\n- No unresolved conflicts between nodes.\n- Companion staged in the integration run directory and listed in projectContract.deliverables.\n')
   await recordAcceptance(baseDir, initI.runDir, [{ id: 'INT-01', result: 'PASS' }], log)
 
-  const fin = await finalizeRun(baseDir, initI.runDir, log, 'first')
+  const fin = await closeNode(baseDir, plan.projectId, 'integration', initI.runDir, log)
 
   // Exact tree: the two declared files + the mapped audit file + MANIFEST.
   const tree = (await walk(path.join(baseDir, 'outputs', 'demo-webgpu-md'))).sort()
@@ -359,19 +375,19 @@ one quarter of headroom.
   assert.equal(ruleOf['report.md'], 'declared')
   assert.equal(ruleOf['process-notes.md'], 'declared', 'companion is a declared deliverable')
   assert.equal(ruleOf['audit/acceptance-integration.json'], 'audit', 'internal evidence only via diagnostic mapping')
-  assert.equal(man.policyVersion, 1)
+  assert.equal(man.kind, 'publish-manifest')
   assert.equal(man.projectId, 'demo-webgpu-md')
   assert.ok(!tree.some((rel) => /\.(tex|fls|aux|pdf)$/.test(rel)), 'A: no TeX artifacts for a markdown project')
 
   // No per-issue folders for bound v2 runs; one project folder only.
-  const outputsTop = (await fs.readdir(path.join(baseDir, 'outputs'))).sort()
+  const outputsTop = (await fs.readdir(path.join(baseDir, 'outputs'), { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
   assert.deepEqual(outputsTop, ['demo-webgpu-md'], 'A: exactly one project folder: ' + JSON.stringify(outputsTop))
 
-  // Journal synced by finalize (merge/patch).
+  // The integration node completes in the project journal after publication.
   const stateAfter = JSON.parse(await fs.readFile(path.join(projectDir, 'state.json'), 'utf8'))
   assert.equal(stateAfter.nodes.integration.status, 'done')
   assert.equal(stateAfter.nodes.integration.runStatus, 'complete')
-  assert.ok(Array.isArray(stateAfter.nodes.integration.receipts) && stateAfter.nodes.integration.receipts.length >= 3)
+  assert.ok(Array.isArray(stateAfter.nodes.integration.receipts) && stateAfter.nodes.integration.receipts.length >= 2)
 
   // Idempotent re-finalize: no content or timestamp churn.
   const hashTree = async (dir) => {
@@ -385,7 +401,7 @@ one quarter of headroom.
     return out
   }
   const before = await hashTree(path.join(baseDir, 'outputs', 'demo-webgpu-md'))
-  await finalizeRun(baseDir, initI.runDir, log, 'idempotent')
+  await closeNode(baseDir, plan.projectId, 'integration', initI.runDir, log)
   const after = await hashTree(path.join(baseDir, 'outputs', 'demo-webgpu-md'))
   assert.deepEqual(after, before, 'A: re-finalize changes neither content nor timestamps')
 
@@ -445,15 +461,16 @@ async function runB() {
   ].join('\n')
 
   const plan = {
-    schemaVersion: 2, projectId: 'demo-webgpu-tex-pdf', projectName: 'WebGPU adoption decision (TeX, PDF-only exposure)',
+    kind: core.PLAN_KIND, projectId: 'demo-webgpu-tex-pdf', projectName: 'WebGPU adoption decision (TeX, PDF-only exposure)',
     approvedAt: NOW, revision: 1, integrationId: 'integration',
     projectContract: {
       goal: 'Decide whether to migrate the data-viz product from WebGL2 to WebGPU.',
-      exposurePolicyVersion: 1,
       deliverables: ['final.pdf'],
+      rebuildable: false,
+      diagnosticMappings: [],
       acceptance: [{ id: 'PROJECT-01', text: 'Compiled decision report PDF is current.', required: true }],
       test: 'Verify the PDF builds and the four sections are present.',
-      finalWordBudget: 8000,
+      wordBudget: 8000,
     },
     nodes: [
       {
@@ -470,9 +487,8 @@ async function runB() {
     ],
   }
   const log = []
-  const { state } = await setupProject(baseDir, plan.projectId, plan)
+  await setupProject(baseDir, plan.projectId, plan)
   const initI = await initNode(baseDir, plan.projectId, 'integration', 'PDF-INT-01', log)
-  updateState(state, 'integration', { issueId: 'PDF-INT-01', runDir: initI.runDir })
 
   const iRun = path.join(baseDir, initI.runDir)
   await write(iRun, 'output.tex', certTex)
@@ -486,15 +502,20 @@ async function runB() {
   log.push({ tool: 'autoresearch_tex_final_check', args: { runDir: initI.runDir }, ok: check.ok, clean: check.clean, wordCount: check.wordCount, budgetOk: check.budgetOk })
   assert.equal(check.ok, true, 'B: tex_final_check must pass: ' + JSON.stringify(check.staticErrors ?? check.errors ?? check, null, 2).slice(0, 800))
   assert.equal(check.clean, true, 'B: strict build must be clean')
+  assert.equal(check.wordBudget, plan.projectContract.wordBudget, 'B: use the budget from the approved plan')
   assert.equal(check.budgetOk, true, 'B: word budget must hold')
 
+  await integrationPreflight(baseDir, plan.projectId, log)
+  await preview(baseDir, initI.runDir, 'final.tex', log)
   await recordAcceptance(baseDir, initI.runDir, [{ id: 'INT-01', result: 'PASS' }], log)
   const receipt = JSON.parse(await fs.readFile(path.join(iRun, 'acceptance.json'), 'utf8'))
-  assert.ok(receipt.finalBuild, 'B: finalBuild record must be captured')
-  assert.equal(receipt.finalBuild.sourcePath, 'final.tex')
-  assert.equal(receipt.finalBuild.pdfPath, 'final.pdf')
+  assert.equal(receipt.finalBuilds.length, 1)
+  const [build] = receipt.finalBuilds
+  assert.ok(core.validTexBuildRecord(build))
+  assert.equal(build.sourcePath, 'final.tex')
+  assert.equal(build.pdfPath, 'final.pdf')
 
-  const fin = await finalizeRun(baseDir, initI.runDir, log, 'first')
+  const fin = await closeNode(baseDir, plan.projectId, 'integration', initI.runDir, log)
   const tree = (await walk(path.join(baseDir, 'outputs', 'demo-webgpu-tex-pdf'))).sort()
   assert.deepEqual(tree, ['MANIFEST.json', 'final.pdf'], 'B: PDF-only exposure tree: ' + JSON.stringify(tree))
   assert.ok(!tree.some((rel) => rel.endsWith('.tex') || rel.endsWith('.fls') || rel.endsWith('.bib')), 'B: no source/fls/bib exposure')
@@ -503,9 +524,9 @@ async function runB() {
   // The published PDF is byte-identical to the accepted build.
   const publishedPdf = await fs.readFile(path.join(baseDir, 'outputs', 'demo-webgpu-tex-pdf', 'final.pdf'))
   assert.ok(publishedPdf.subarray(0, 4).toString() === '%PDF', 'B: published file must be a real PDF')
-  assert.equal(sha256(publishedPdf), receipt.finalBuild.pdfHash, 'B: published PDF hash must match the accepted build')
+  assert.equal(sha256(publishedPdf), build.pdfHash, 'B: published PDF hash must match the accepted build')
 
-  const outputsTop = (await fs.readdir(path.join(baseDir, 'outputs'))).sort()
+  const outputsTop = (await fs.readdir(path.join(baseDir, 'outputs'), { withFileTypes: true })).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
   assert.deepEqual(outputsTop, ['demo-webgpu-tex-pdf'])
   const temp = await tempRetentionSummary(baseDir)
   assert.deepEqual(temp.stagingLeftovers, [], 'B: no staging leftovers')
@@ -561,17 +582,16 @@ async function runC() {
   const extraBib = '@misc{fleet2024, author={Fleet Analytics Team}, title={Corporate browser fleet survey}, year={2024}, note={Internal}}\n'
 
   const plan = {
-    schemaVersion: 2, projectId: 'demo-webgpu-tex-full', projectName: 'WebGPU adoption decision (TeX, reproducible package)',
+    kind: core.PLAN_KIND, projectId: 'demo-webgpu-tex-full', projectName: 'WebGPU adoption decision (TeX, reproducible package)',
     approvedAt: NOW, revision: 1, integrationId: 'integration',
     projectContract: {
       goal: 'Decide whether to migrate the data-viz product from WebGL2 to WebGPU.',
-      exposurePolicyVersion: 1,
       deliverables: ['final.tex', 'final.pdf', 'references.bib', 'extra-refs.bib (supporting entries)'],
       rebuildable: true,
       diagnosticMappings: [{ sourcePath: 'output.tex', destinationPath: 'audit/audit-certificate.tex' }],
       acceptance: [{ id: 'PROJECT-01', text: 'Reproducible source package with resolved references.', required: true }],
       test: 'Rebuild the published package in a clean directory.',
-      finalWordBudget: 8000,
+      wordBudget: 8000,
     },
     nodes: [
       {
@@ -588,9 +608,8 @@ async function runC() {
     ],
   }
   const log = []
-  const { state } = await setupProject(baseDir, plan.projectId, plan)
+  await setupProject(baseDir, plan.projectId, plan)
   const initI = await initNode(baseDir, plan.projectId, 'integration', 'FULL-INT-01', log)
-  updateState(state, 'integration', { issueId: 'FULL-INT-01', runDir: initI.runDir })
 
   const iRun = path.join(baseDir, initI.runDir)
   await write(iRun, 'output.tex', certTex)
@@ -606,11 +625,13 @@ async function runC() {
   assert.equal(check.ok, true, 'C: tex_final_check must pass: ' + JSON.stringify(check.staticErrors ?? check.errors ?? check, null, 2).slice(0, 800))
   assert.equal(check.clean, true, 'C: strict build must be clean')
 
+  await integrationPreflight(baseDir, plan.projectId, log)
+  await preview(baseDir, initI.runDir, 'final.tex', log)
   await recordAcceptance(baseDir, initI.runDir, [{ id: 'INT-01', result: 'PASS' }], log)
   const receipt = JSON.parse(await fs.readFile(path.join(iRun, 'acceptance.json'), 'utf8'))
-  assert.ok(receipt.finalBuild?.flsPath, 'C: finalBuild must carry the recorder (flsPath)')
+  assert.equal(receipt.finalBuilds[0]?.flsPath, 'final.fls')
 
-  const fin = await finalizeRun(baseDir, initI.runDir, log, 'first')
+  const fin = await closeNode(baseDir, plan.projectId, 'integration', initI.runDir, log)
   const projDir = path.join(baseDir, 'outputs', 'demo-webgpu-tex-full')
   const tree = (await walk(projDir)).sort()
   assert.deepEqual(tree, [
@@ -636,10 +657,10 @@ async function runC() {
   assert.equal(entry('audit/audit-certificate.tex').sourceRule, 'audit', 'internal certificate only via mapping')
 
   // ── clean-workspace rebuild: the published package must be relocatable ────
-  const cleanDir = path.join(outRoot, 'run-c-clean-rebuild')
-  await fs.cp(projDir, cleanDir, { recursive: true })
-  await fs.rm(path.join(cleanDir, 'MANIFEST.json'), { force: true })
-  await fs.rm(path.join(cleanDir, 'audit'), { recursive: true, force: true })
+  const cleanDir = await fs.mkdtemp(path.join(outRoot, 'run-c-clean-rebuild-'))
+  for (const rel of tree.filter((file) => /\.(tex|bib)$/.test(file) && !file.startsWith('audit/'))) {
+    await fs.copyFile(path.join(projDir, rel), path.join(cleanDir, rel))
+  }
   let rebuild = { ok: false, detail: '' }
   try {
     execFileSync('latexmk', ['-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-recorder', 'final.tex'], { cwd: cleanDir, stdio: 'pipe' })

@@ -33,8 +33,6 @@ let standardBehaviour = async (request) => ({
   truncated: false,
 })
 const webService = {
-  fetchProviders: new Map(),
-  searchProviders: new Map(),
   async fetch(request, signal) { standardCalls += 1; return await standardBehaviour(request, signal) },
 }
 

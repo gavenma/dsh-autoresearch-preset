@@ -110,9 +110,11 @@ try {
   // A CANONICAL journal: the projection acknowledgement validates before it
   // writes, so a fixture that could not validate would be refused (correctly)
   // instead of exercised.
-  const state = { kind: 'project-state', projectId, marker: core.projectMarker(projectId), createdAt: '2026-09-14T00:00:00.000Z', updatedAt: '2026-09-14T00:00:00.000Z', project: { linearProjectId: 'LP-1', url: '', createdAt: '' }, integrationRevision: 1, commentCursors: {}, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError: '', nodes: { accepted: { status: 'done', issueId: '', identifier: '', url: '', linearState: '', runDir: '', runStatus: '', currentStep: '', currentPass: null, hasFinal: false, finalCommentId: '', receipts: [], causalHolds: [], nodeRevision: 1, leaseId: '', failureReason: '', contextDigest: null, contextDigestAt: null, projectionStatus: 'pending', updatedAt: '2026-09-14T00:00:00.000Z', linearProjection: { projectId, nodeId: 'accepted', status: 'done', blockedBy: ['upstream'], reason: 'upstream receipt invalid', updatedAt: '2026-09-14T00:00:00.000Z' } } } }
+  const state = { kind: 'project-state', projectId, marker: core.projectMarker(projectId), createdAt: '2026-09-14T00:00:00.000Z', updatedAt: '2026-09-14T00:00:00.000Z', project: { completionAuthority: 'linear', linearProjectId: 'LP-1', url: '', createdAt: '' }, integrationRevision: 1, commentCursors: {}, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError: '', nodes: { accepted: { status: 'blocked', issueId: '', identifier: '', url: '', linearState: '', runDir: '', runStatus: '', currentStep: '', currentPass: null, hasFinal: false, finalCommentId: '', receipts: [], causalHolds: [], nodeRevision: 1, leaseId: '', failureReason: '', contextDigest: null, contextDigestAt: null, projectionStatus: 'pending', updatedAt: '2026-09-14T00:00:00.000Z', linearProjection: { projectId, nodeId: 'accepted', status: 'blocked', blockedBy: ['upstream'], reason: 'upstream receipt invalid', updatedAt: '2026-09-14T00:00:00.000Z' } } } }
   await fileService.writeText(statePath, JSON.stringify(state, null, 2) + '\n')
-  await assert.rejects(invoke('linear_project_node', { projectId, nodeId: 'accepted', issueId: 'ISS-1', stateId: 'done', blockedLabelId: 'autoresearch-blocked', status: 'done', blockedBy: ['upstream'], reason: 'upstream receipt invalid', contextDigest, baseDir }), /simulated Linear outage/)
+  const completion = { issueId: 'ISS-1', stateId: 'done', blockedLabelId: 'autoresearch-blocked', status: 'done', contextDigest }
+  await assert.rejects(invoke('linear_project_node', { projectId, nodeId: 'accepted', ...completion, baseDir }), /use.*close_node/i)
+  await assert.rejects(invoke('linear_project_node', { projectId, nodeId: 'accepted', issueId: 'ISS-1', stateId: 'started', blockedLabelId: 'autoresearch-blocked', status: 'blocked', blockedBy: ['upstream'], reason: 'upstream receipt invalid', contextDigest, baseDir }), /simulated Linear outage/)
   assert.equal(remote.mutations, 0)
   assert.equal(JSON.parse(await fs.readFile(statePath, 'utf8')).nodes.accepted.projectionStatus, 'pending')
 
@@ -120,7 +122,7 @@ try {
   remote.failAfterComment = true
   const firstReplay = await invoke('linear_sync_reconcile', { projectId, baseDir, maxAttempts: 5 })
   assert.equal(firstReplay.results.at(-1).status, 'retry')
-  assert.equal(remote.issue.state.id, 'done')
+  assert.equal(remote.issue.state.id, 'started')
   assert.deepEqual(remote.issue.labels.map((label) => label.id).sort(), ['autoresearch-blocked', 'user-label'])
   assert.equal(remote.issue.comments.length, 1)
   const mutationCount = remote.mutations
@@ -146,6 +148,15 @@ try {
   assert.equal(journalRepair.results.at(-1).journal.ok, true)
   assert.equal(remote.mutations, mutationCount)
   assert.equal(JSON.parse(await fs.readFile(statePath, 'utf8')).nodes.accepted.projectionStatus, 'confirmed')
+
+  const { outbox } = await invoke('linear_sync_enqueue', { projectId, nodeId: 'accepted', operation: 'node.project', payload: completion, baseDir })
+  const beforeDoneReplay = await fs.readFile(statePath, 'utf8')
+  const doneReplay = await invoke('linear_sync_reconcile', { projectId, baseDir })
+  const refused = doneReplay.results.find((entry) => entry.mutationKey === outbox.mutationKey)
+  assert.equal(refused.status, 'blocked')
+  assert.match(refused.error, /use.*close_node/i)
+  assert.equal(remote.mutations, mutationCount)
+  assert.equal(await fs.readFile(statePath, 'utf8'), beforeDoneReplay)
 
   remote.issue.archivedAt = '2026-01-02T00:00:00Z'
   await invoke('linear_sync_enqueue', { projectId, nodeId: 'accepted', operation: 'comment', payload: { issueId: 'ISS-1', body: 'marker archived', marker: 'marker archived' }, baseDir })

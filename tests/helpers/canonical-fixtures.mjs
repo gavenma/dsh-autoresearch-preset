@@ -116,7 +116,7 @@ export function plan({
 
 // A canonical project-state record matching the runtime journal shape
 // (projectstate.emptyState). No schemaVersion; kind-tagged.
-export function projectState({ projectId = 'proj-test', nodes = {}, createdAt = NOW, updatedAt = NOW, project = { linearProjectId: '', url: '', createdAt: '' }, integrationRevision = 1, commentCursors = {}, integration = { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError = '', ...extra } = {}) {
+export function projectState({ projectId = 'proj-test', nodes = {}, createdAt = NOW, updatedAt = NOW, project = { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' }, integrationRevision = 1, commentCursors = {}, integration = { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError = '', ...extra } = {}) {
   return {
     kind: 'project-state',
     projectId,
@@ -134,7 +134,7 @@ export function projectState({ projectId = 'proj-test', nodes = {}, createdAt = 
 }
 
 // A canonical acceptance receipt (kind-tagged, no schemaVersion).
-export function receipt({ projectId = 'proj-test', planRevision = 1, nodeId, nodeContractDigest, outputHash, artifactFormat = 'tex', artifactPath = 'output.tex', finalBuild = null, overall = 'PASS' } = {}) {
+export function receipt({ projectId = 'proj-test', planRevision = 1, nodeId, nodeContractDigest, outputHash, artifactFormat = 'tex', artifactPath = 'output.tex', finalBuilds = [], overall = 'PASS' } = {}) {
   const receiptBody = {
     kind: 'acceptance-receipt',
     projectId,
@@ -144,7 +144,7 @@ export function receipt({ projectId = 'proj-test', planRevision = 1, nodeId, nod
     nodeRevision: 1,
     outputHash,
     artifact: { path: artifactPath, format: artifactFormat, sha256: outputHash },
-    finalBuild,
+    finalBuilds,
     verificationBuild: null,
     artifactFormat,
     issuedAt: NOW,

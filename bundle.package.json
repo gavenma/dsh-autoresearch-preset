@@ -8,6 +8,6 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
-    "testedDsh": "0.2.1-rc.5"
+    "testedDsh": "0.2.2-rc.5"
   }
 }

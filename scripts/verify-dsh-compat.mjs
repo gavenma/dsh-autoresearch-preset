@@ -32,15 +32,14 @@
 // then the newest `~/.npm/_npx/*` tree. No installation found = failure.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import yaml from 'js-yaml'
-
-const DSH_PACKAGE = '@deepseek-ai/dsh'
-const DSH_SCOPE = '@deepseek-ai'
+import { TESTED_DSH_VERSION } from './compat-baseline.mjs'
+import { INTERFACE_CONTRACTS, interfaceContractViolations } from './compat-contracts.mjs'
+import { buildTypeMemberIndex, extractBraceBlock, resolveTypeMembers } from './dsh-declarations.mjs'
+import { DSH_PACKAGE, DSH_SCOPE, resolveInstall } from './dsh-installation.mjs'
 const JS_EXPR_KEY = '__jsExpr'
 const DECLARED_JS_EXPR_KEY = '__autoresearchJsExpr'
 const byCodeUnit = (left, right) => (left < right ? -1 : left > right ? 1 : 0)
@@ -63,7 +62,7 @@ const EXPECTED_SERVICE_METHODS = {
   credentials: ['resolve'],
   timer: ['timeout'],
   llm: ['listModels', 'listProviders', 'resolveModelInfo'],
-  web: ['search', 'fetch'],
+  web: ['search', 'fetch', 'listProviders', 'searchReady', 'fetchReady'],
   // Post subagent-port surface: the rc.5 replacement for the removed
   // `SubagentRuntime.start`. The dynamic scan fails on a lingering `start` call.
   subagents: ['startActivation'],
@@ -71,27 +70,18 @@ const EXPECTED_SERVICE_METHODS = {
   agentPresets: ['register'],
 }
 
-// Reviewed service property reads that are not methods. The installed
-// declaration may be narrower than runtime (TypeScript `private` is compile-time
-// only), so each entry states what the gate can actually prove:
+// Reviewed service property reads that are not methods. Each entry states what
+// the gate can prove:
 //   public            — the installed type declares it; verified.
 //   runtime-private   — absent from public types but present in the package's
 //                       installed JS; reported as explicitly unverifiable.
 //   (never certified) — present in neither public types nor installed JS:
 //                       measured drift, the gate FAILS.
-// `web.searchProviderId`/`fetchProviderId` existed on 0.2.0-rc.2's WebRuntime
-// and are gone in 0.2.1-rc.5 (config moved to schemastery volatiles read through
-// `config.*.get()`); reading them now yields undefined. The reviewed fix keeps
-// them as a legacy fallback BEHIND the rc.5 volatile probe, so absence here is
-// expected — it is reported explicitly instead of failing the gate. The actual
-// behavior (resolving the configured provider id) is a source-level contract,
-// covered by the web dependency-preflight regression, not by this static gate.
+// The preset reads no web selection state: provider selection is host-owned and
+// consumed through public seam methods. The one remaining reviewed read is the
+// public sandbox-policy root used as the deployment-root fallback.
 const PROPERTY_READ_ALLOWLIST = {
-  'web.searchProviders': { surface: 'runtime-private', package: '@deepseek-ai/dsh-web', note: 'private in the installed .d.ts, live Map instance field in lib/index.js' },
-  'web.fetchProviders': { surface: 'runtime-private', package: '@deepseek-ai/dsh-web', note: 'private in the installed .d.ts, live Map instance field in lib/index.js' },
-  'web.config': { surface: 'runtime-private', package: '@deepseek-ai/dsh-web', note: 'private in the installed .d.ts; the reviewed rc.5 read is `web.config?.searchProvider?.get?.()`' },
-  'web.searchProviderId': { surface: 'legacy-fallback', package: '@deepseek-ai/dsh-web', note: 'rc.2 runtime field, removed in 0.2.1; read only as a fallback behind the rc.5 `config.searchProvider.get()` probe' },
-  'web.fetchProviderId': { surface: 'legacy-fallback', package: '@deepseek-ai/dsh-web', note: 'rc.2 runtime field, removed in 0.2.1; read only as a fallback behind the rc.5 `config.fetchProvider.get()` probe' },
+  'sandboxPolicy.workspaceRoot': { surface: 'public', package: '@deepseek-ai/dsh-sandbox-policy', note: 'the session policy root, used as the deployment-root fallback' },
 }
 
 // Only these services get generic property-read checking: their fields are the
@@ -100,12 +90,12 @@ const PROPERTY_READ_ALLOWLIST = {
 // service handle, and reading a response object is not reading the service).
 // Reads on other services are reported as ignored scope, never silently
 // certified.
-const PROPERTY_READ_SURFACES = new Set(Object.keys(PROPERTY_READ_ALLOWLIST).map((label) => label.slice(0, label.indexOf('.'))))
+const PROPERTY_READ_SURFACES = new Set(['web', ...Object.keys(PROPERTY_READ_ALLOWLIST).map((label) => label.slice(0, label.indexOf('.')))])
 
 // Configurations whose plugin deliberately exports no Config schema but whose
 // keys are read by another in-package function. Fail-closed is the default;
 // these are reviewed exceptions, reported as explicit `unverifiable` lines and
-// covered by the real mount e2e (tests/rc2-registration.test.mjs). Anything not
+// covered by the real mount e2e (tests/install-admission.test.mjs). Anything not
 // listed here that has config but no exported Config schema still fails.
 const UNVERIFIABLE_ROW_CONFIG_ALLOWLIST = {
   'plan-mode': '@deepseek-ai/dsh-plan-mode exports no Config (its resolveConfig() reads `section`); mount e2e covers the row',
@@ -140,152 +130,6 @@ function parseArgs(argv) {
   options.composition ??= path.join(options.root, 'agent.cordis.yml')
   options.src ??= path.join(options.root, 'src')
   return options
-}
-
-// ── installed-tree resolution ───────────────────────────────────────────────
-/** Parse a dsh package.json candidate into `{ anchor, version, modulesDir }`. */
-function anchorFromManifest(candidate) {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(candidate, 'utf8'))
-    if (manifest.name !== DSH_PACKAGE || typeof manifest.version !== 'string') return null
-    // <modulesDir>/@deepseek-ai/dsh/package.json
-    const modulesDir = path.dirname(path.dirname(path.dirname(candidate)))
-    return { anchor: candidate, version: manifest.version, modulesDir }
-  } catch {
-    return null
-  }
-}
-
-/** Interpret one path argument as a dsh package.json, package dir, or tree. */
-function anchorFromPath(candidate) {
-  const absolute = path.resolve(candidate)
-  const tried = []
-  const attempts = absolute.endsWith('.json')
-    ? [absolute]
-    : [
-        path.join(absolute, 'package.json'),
-        path.join(absolute, 'node_modules', DSH_SCOPE, 'dsh', 'package.json'),
-        path.join(absolute, DSH_SCOPE, 'dsh', 'package.json'),
-        path.join(absolute, 'dsh', 'package.json'),
-      ]
-  for (const attempt of attempts) {
-    tried.push(attempt)
-    const anchor = anchorFromManifest(attempt)
-    if (anchor) return { ...anchor, tried }
-  }
-  return { anchor: null, tried }
-}
-
-/** Version ordering good enough for cache selection; locale-free and total. */
-function compareVersions(left, right) {
-  const split = (version) => {
-    const dash = version.indexOf('-')
-    const core = (dash < 0 ? version : version.slice(0, dash)).split('.').map((part) => Number(part) || 0)
-    const pre = dash < 0 ? '' : version.slice(dash + 1)
-    return { core, pre }
-  }
-  const a = split(left)
-  const b = split(right)
-  for (let index = 0; index < Math.max(a.core.length, b.core.length); index += 1) {
-    const delta = (a.core[index] ?? 0) - (b.core[index] ?? 0)
-    if (delta !== 0) return delta
-  }
-  if (a.pre === b.pre) return 0
-  // A release outranks its prereleases; prerelease strings compare lexically.
-  if (a.pre === '') return 1
-  if (b.pre === '') return -1
-  return a.pre < b.pre ? -1 : 1
-}
-
-/** Find the `@deepseek-ai/dsh/package.json` above a `dsh` executable. */
-function anchorFromExecutable(executable) {
-  let real
-  try {
-    real = fs.realpathSync(executable)
-  } catch {
-    return null
-  }
-  let current = path.dirname(real)
-  for (;;) {
-    const direct = anchorFromManifest(path.join(current, 'package.json'))
-    if (direct) return direct.name === DSH_PACKAGE ? direct : null
-    const nested = anchorFromManifest(path.join(current, 'node_modules', DSH_SCOPE, 'dsh', 'package.json'))
-    if (nested) return nested
-    const sibling = anchorFromManifest(path.join(current, DSH_SCOPE, 'dsh', 'package.json'))
-    if (sibling) return sibling
-    const parent = path.dirname(current)
-    if (parent === current) return null
-    current = parent
-  }
-}
-
-function findOnPath() {
-  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
-    if (!dir) continue
-    const candidate = path.join(dir, process.platform === 'win32' ? 'dsh.cmd' : 'dsh')
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK)
-    } catch {
-      continue
-    }
-    const anchor = anchorFromExecutable(candidate)
-    if (anchor) return { ...anchor, via: 'PATH' }
-  }
-  return null
-}
-
-function findNpx() {
-  const base = path.join(os.homedir(), '.npm', '_npx')
-  let entries = []
-  try {
-    entries = fs.readdirSync(base)
-  } catch {
-    return null
-  }
-  const found = []
-  for (const entry of entries) {
-    const anchor = anchorFromManifest(path.join(base, entry, 'node_modules', DSH_SCOPE, 'dsh', 'package.json'))
-    if (anchor) found.push(anchor)
-  }
-  if (found.length === 0) return null
-  found.sort((left, right) => compareVersions(left.version, right.version))
-  return { ...found[found.length - 1], via: 'npx cache' }
-}
-
-/**
- * Resolve the installed DSH tree.
- * @returns `{ ok: true, anchor, version, modulesDir, via } | { ok: false, message }`
- */
-function resolveInstall(options) {
-  if (options.dsh) {
-    const found = anchorFromPath(options.dsh)
-    if (!found.anchor) {
-      return {
-        ok: false,
-        message: `--dsh "${options.dsh}" is not a ${DSH_PACKAGE} installation (looked for: ${found.tried.join(', ')}).`,
-      }
-    }
-    return { ok: true, ...found.anchor, via: '--dsh' }
-  }
-  if (process.env.DSH_INSTALL_ANCHOR) {
-    const found = anchorFromPath(process.env.DSH_INSTALL_ANCHOR)
-    if (!found.anchor) {
-      return {
-        ok: false,
-        message: `DSH_INSTALL_ANCHOR="${process.env.DSH_INSTALL_ANCHOR}" is not a ${DSH_PACKAGE} installation (looked for: ${found.tried.join(', ')}).`,
-      }
-    }
-    return { ok: true, ...found.anchor, via: 'DSH_INSTALL_ANCHOR' }
-  }
-  const onPath = findOnPath()
-  if (onPath) return { ok: true, ...onPath }
-  const npx = findNpx()
-  if (npx) return { ok: true, ...npx }
-  return {
-    ok: false,
-    message: `no ${DSH_PACKAGE} installation found. Pass --dsh <path to the @deepseek-ai/dsh package.json or its node_modules tree>, `
-      + 'set DSH_INSTALL_ANCHOR, or put `dsh` on PATH.',
-  }
 }
 
 // ── composition parsing (same entry-list dialect the Loader mounts) ─────────
@@ -420,6 +264,26 @@ function createReport() {
   return { checks, addCheck, failures, addFailure, unverifiable, addUnverifiable }
 }
 
+/**
+ * Run one check with containment: a throw becomes one failure naming the check
+ * and the run continues. The failure list is the authoritative signal, so this
+ * helper deliberately does not add a second `checks` entry on throw.
+ */
+async function containCheck(report, check, run) {
+  try {
+    return await run()
+  } catch (error) {
+    report.addFailure({
+      check,
+      row: null,
+      key: null,
+      expected: 'a completed check',
+      actual: error instanceof Error ? error.message : String(error),
+    })
+    return undefined
+  }
+}
+
 // ── installed-surface readers ───────────────────────────────────────────────
 /** Resolve a plugin specifier inside the installed tree and import it. */
 function installedImporter(modulesDir) {
@@ -482,19 +346,6 @@ function collectContextServices(modulesDir) {
     }
   }
   walk(path.join(modulesDir, DSH_SCOPE))
-  const extractBlock = (text, startIndex) => {
-    const open = text.indexOf('{', startIndex)
-    if (open < 0) return null
-    let depth = 0
-    for (let index = open; index < text.length; index += 1) {
-      if (text[index] === '{') depth += 1
-      else if (text[index] === '}') {
-        depth -= 1
-        if (depth === 0) return text.slice(open + 1, index)
-      }
-    }
-    return null
-  }
   for (const file of files) {
     let text
     try {
@@ -505,7 +356,9 @@ function collectContextServices(modulesDir) {
     const packageName = path.relative(path.join(modulesDir, DSH_SCOPE), file).split(path.sep)[0]
     let index = 0
     while ((index = text.indexOf('interface Context', index)) >= 0) {
-      const body = extractBlock(text, index)
+      const open = text.indexOf('{', index)
+      const body = open < 0 ? null : extractBraceBlock(text, open)
+      if (body === null) { index += 'interface Context'.length; continue }
       if (body !== null) {
         // Top-level property declarations only; nested object types are members.
         let depth = 0
@@ -652,10 +505,13 @@ async function checkPackages(rows, report, install, importInstalled) {
       })
     }
   }
-  return report.addCheck('packages', report.failures.length === failuresBefore, {
-    imported: loaded.size,
-    dshVersion: install.version,
-  }) && loaded
+  return {
+    ok: report.addCheck('packages', report.failures.length === failuresBefore, {
+      imported: loaded.size,
+      dshVersion: install.version,
+    }),
+    loaded,
+  }
 }
 
 function checkConfigs(rows, loaded, report) {
@@ -1065,7 +921,7 @@ function checkServices(options, install, report) {
 }
 
 // ── service method/field surface ────────────────────────────────────────────
-// A service that keeps its NAME but loses a METHOD is exactly the 0.2.1
+// A service that keeps its NAME but loses a METHOD is exactly the upgrade
 // breakage class (`subagents.start` → `startActivation`, removed WebRuntime
 // provider-id fields). Names-only verification cannot see it, so this pass
 // resolves every consumed service to its installed Context-augmentation type and
@@ -1123,116 +979,13 @@ function readPresetSources(options) {
   return files.sort(byCodeUnit)
 }
 
-/** Brace-match one block starting at the first `{` at or after `start`. */
-function extractBraceBlock(text, start) {
-  const open = text.indexOf('{', start)
-  if (open < 0) return null
-  let depth = 0
-  for (let index = open; index < text.length; index += 1) {
-    if (text[index] === '{') depth += 1
-    else if (text[index] === '}') {
-      depth -= 1
-      if (depth === 0) return text.slice(open + 1, index)
-    }
-  }
-  return null
-}
-
-const DECLARATION_MODIFIERS = '(?:(?:public|private|protected|static|async|readonly|get|set|abstract|override|declare)\\s+)*'
-const METHOD_MEMBER = new RegExp(`^\\s*${DECLARATION_MODIFIERS}([A-Za-z_$][\\w$]*)\\s*(?:<[^>]*>)?\\s*\\(`)
-const PROPERTY_MEMBER = new RegExp(`^\\s*${DECLARATION_MODIFIERS}([A-Za-z_$][\\w$]*)\\??\\s*[:(]`)
-
-/** Index every installed class/interface declaration: member names + bases. */
-function buildTypeMemberIndex(modulesDir) {
-  const index = new Map() // `${package}\0${type}` -> { package, type, members, publicMembers, bases }
-  const files = []
-  const walk = (directory) => {
-    let entries
-    try {
-      entries = fs.readdirSync(directory, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      const child = path.join(directory, entry.name)
-      if (entry.isDirectory()) {
-        if (entry.name !== 'node_modules' && entry.name !== 'dist') walk(child)
-      } else if (entry.isFile() && entry.name.endsWith('.d.ts')) {
-        files.push(child)
-      }
-    }
-  }
-  walk(path.join(modulesDir, DSH_SCOPE))
-  const declaration = /(?:export\s+)?(?:declare\s+)?(?:abstract\s+)?(class|interface)\s+([A-Za-z_$][\w$]*)([^{;]*)\{/g
-  for (const file of files) {
-    let text
-    try {
-      text = fs.readFileSync(file, 'utf8')
-    } catch {
-      continue
-    }
-    const packageName = path.relative(path.join(modulesDir, DSH_SCOPE), file).split(path.sep)[0]
-    let match
-    declaration.lastIndex = 0
-    while ((match = declaration.exec(text)) !== null) {
-      const typeName = match[2]
-      const header = match[3] ?? ''
-      const body = extractBraceBlock(text, match.index + match[0].length - 1)
-      if (body === null) continue
-      const key = `${packageName}\0${typeName}`
-      let entry = index.get(key)
-      if (!entry) {
-        entry = { package: packageName, type: typeName, members: new Set(), publicMembers: new Set(), bases: [] }
-        index.set(key, entry)
-      }
-      const baseMatch = /extends\s+([A-Za-z_$][\w$.]*)/.exec(header)
-      if (baseMatch) entry.bases.push(baseMatch[1].split('.').pop())
-      for (const line of body.split('\n')) {
-        const method = METHOD_MEMBER.exec(line)
-        if (method) {
-          entry.members.add(method[1])
-          if (!/\bprivate\b/.test(line.slice(0, line.indexOf(method[1])))) entry.publicMembers.add(method[1])
-          continue
-        }
-        const property = PROPERTY_MEMBER.exec(line)
-        if (property) {
-          entry.members.add(property[1])
-          if (!/\bprivate\b/.test(line.slice(0, line.indexOf(property[1])))) entry.publicMembers.add(property[1])
-        }
-      }
-    }
-  }
-  return index
-}
-
-/** Resolve a type's members, following same-tree `extends` chains. */
-function resolveTypeMembers(index, packageName, typeName, depth = 0) {
-  if (depth > 6) return null
-  let entry = index.get(`${packageName}\0${typeName}`)
-  if (!entry) {
-    for (const candidate of index.values()) {
-      if (candidate.type === typeName) { entry = candidate; break }
-    }
-  }
-  if (!entry) return null
-  const members = new Set(entry.members)
-  const publicMembers = new Set(entry.publicMembers)
-  for (const base of entry.bases) {
-    const inherited = resolveTypeMembers(index, entry.package, base, depth + 1)
-    if (!inherited) continue
-    for (const member of inherited.members) members.add(member)
-    for (const member of inherited.publicMembers) publicMembers.add(member)
-  }
-  return { members, publicMembers, package: entry.package, type: entry.type }
-}
-
 /** Verify one method against every Context-augmentation type for the service. */
 function verifyServiceMethod(augmentations, index, service, method) {
   const candidates = augmentations.get(service) ?? []
   const verifiedBy = []
   for (const candidate of candidates) {
     const resolved = resolveTypeMembers(index, candidate.package, candidate.type)
-    if (resolved?.members.has(method)) verifiedBy.push(`${resolved.type} (${candidate.package})`)
+    if (resolved?.publicMembers.has(method)) verifiedBy.push(`${resolved.type} (${candidate.package})`)
   }
   return { verified: verifiedBy.length > 0, verifiedBy: [...new Set(verifiedBy)], candidates }
 }
@@ -1275,10 +1028,9 @@ function runtimeIdentifierPresence(modulesDir, packageName, name, cache = new Ma
  * reviewed property reads. Unknown services/methods are failures (fail closed);
  * only reviewed property reads may be reported as explicitly unverifiable.
  */
-function checkServiceMethods(options, install, report) {
+function checkServiceMethods(options, install, report, index = buildTypeMemberIndex(install.modulesDir)) {
   const failuresBefore = report.failures.length
   const declared = collectContextServices(install.modulesDir)
-  const index = buildTypeMemberIndex(install.modulesDir)
   const files = readPresetSources(options)
   const runtimeCache = new Map()
   const optionalProbes = []
@@ -1459,16 +1211,6 @@ function checkServiceMethods(options, install, report) {
       continue
     }
     const runtimePresent = runtimeIdentifierPresence(install.modulesDir, allowed.package, read.property, runtimeCache)
-    if (allowed.surface === 'legacy-fallback') {
-      report.addUnverifiable({
-        check: 'service-methods',
-        row: label,
-        key: read.property,
-        expected: 'a reviewed legacy fallback read',
-        actual: `${allowed.package}@${install.version}: ${runtimePresent ? 'legacy runtime field present' : 'legacy rc.2 runtime field absent (expected on 0.2.1)'} — ${allowed.note}; read in ${where}`,
-      })
-      continue
-    }
     // runtime-private: certifiable only from the package's installed JavaScript.
     if (runtimePresent) {
       report.addUnverifiable({
@@ -1580,11 +1322,71 @@ async function checkToolSchemas(options, report, importInstalled) {
   })
 }
 
+/**
+ * Compare the installed runtime and the generated artifact with the one tested
+ * baseline. Each mismatch carries its own remediation: a runtime mismatch means
+ * re-verify and bump the baseline; an artifact mismatch means the generated
+ * bundle is stale and the build must run.
+ */
+function checkBaseline(report, install, artifacts, baseline = TESTED_DSH_VERSION) {
+  const failuresBefore = report.failures.length
+  const artifact = artifacts?.bundlePackage?.dsh?.testedDsh ?? null
+  if (install.version !== baseline) {
+    report.addFailure({
+      check: 'baseline',
+      row: `installed ${DSH_PACKAGE}`,
+      key: 'version',
+      expected: `the tested baseline ${baseline}`,
+      actual: `${install.version}; re-run the upgrade playbook against this runtime, port and re-verify the surface, then bump TESTED_DSH_VERSION`,
+    })
+  }
+  if (artifact === null) {
+    report.addFailure({
+      check: 'baseline',
+      row: 'bundle.package.json',
+      key: 'dsh.testedDsh',
+      expected: `the tested baseline ${baseline}`,
+      actual: 'not declared; run `npm run build:preset`',
+    })
+  } else if (artifact !== baseline) {
+    report.addFailure({
+      check: 'baseline',
+      row: 'bundle.package.json',
+      key: 'dsh.testedDsh',
+      expected: `the tested baseline ${baseline}`,
+      actual: `${artifact}; the generated bundle is stale — run \`npm run build:preset\``,
+    })
+  }
+  const ok = report.failures.length === failuresBefore
+  report.addCheck('baseline', ok, { expected: baseline, installed: install.version, artifact })
+  return { expected: baseline, installed: install.version, artifact, ok }
+}
+
+/** Compare the installed declarations with the reviewed interface contracts. */
+function checkInterfaces(report, install, index) {
+  const failuresBefore = report.failures.length
+  const violations = interfaceContractViolations(index)
+  for (const violation of violations) {
+    report.addFailure({
+      check: 'interfaces',
+      row: violation.id,
+      key: violation.member ?? null,
+      expected: violation.expected,
+      actual: violation.actual + (violation.note ? ` (${violation.note})` : ''),
+    })
+  }
+  return report.addCheck('interfaces', report.failures.length === failuresBefore, {
+    contracts: INTERFACE_CONTRACTS.length,
+    violations: violations.length,
+    dshVersion: install.version,
+  })
+}
+
 // ── main ────────────────────────────────────────────────────────────────────
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   const report = createReport()
-  const install = resolveInstall(options)
+  const install = resolveInstall({ ...options, workspaceRoot: options.root })
   const result = {
     ok: false,
     dshVersion: install.ok ? install.version : null,
@@ -1598,6 +1400,7 @@ async function main() {
     unverifiable: report.unverifiable,
     summary: '',
   }
+  result.versions = install.versions ?? []
   if (!install.ok) {
     result.failures.push({ check: 'install', row: null, key: null, expected: `an installed ${DSH_PACKAGE} tree`, actual: install.message })
     result.summary = `FAIL: ${install.message}`
@@ -1609,16 +1412,12 @@ async function main() {
   try {
     compositionEntries = yaml.load(fs.readFileSync(options.composition, 'utf8'), { schema: ENTRY_LIST_SCHEMA })
   } catch { /* reported by checkComposition */ }
-  await checkComposition(options, report)
+  await containCheck(report, 'composition', () => checkComposition(options, report))
   const rows = [...walkRows(Array.isArray(compositionEntries) ? compositionEntries : [])]
   const importInstalled = installedImporter(install.modulesDir)
-  let loaded = new Map()
-  try {
-    loaded = (await checkPackages(rows, report, install, importInstalled)) ?? new Map()
-  } catch (error) {
-    report.addFailure({ check: 'packages', row: null, key: null, expected: 'importable composition packages', actual: error.message })
-  }
-  checkConfigs(rows, loaded, report)
+  const packages = await containCheck(report, 'packages', () => checkPackages(rows, report, install, importInstalled))
+  const loaded = packages?.loaded instanceof Map ? packages.loaded : new Map()
+  await containCheck(report, 'config', () => checkConfigs(rows, loaded, report))
   const artifacts = readGeneratedArtifacts(options, report)
   const manifest = (() => {
     try {
@@ -1627,22 +1426,29 @@ async function main() {
       return {}
     }
   })()
-  await checkCustomRows(rows, report, options, manifest)
+  await containCheck(report, 'custom-rows', () => checkCustomRows(rows, report, options, manifest))
   if (artifacts) {
-    await checkJsExpressions(rows, artifacts, compositionEntries, report)
-    await checkDeclaration(artifacts, compositionEntries, report)
+    await containCheck(report, 'js-expressions', () => checkJsExpressions(rows, artifacts, compositionEntries, report))
+    await containCheck(report, 'declaration', () => checkDeclaration(artifacts, compositionEntries, report))
   } else {
     report.addCheck('js-expressions', false, { expressions: 0 })
     report.addCheck('declaration', false, {})
   }
-  checkServices(options, install, report)
-  checkServiceMethods(options, install, report)
-  await checkToolSchemas(options, report, importInstalled)
-  // Informational: the runtime this artifact claims to have been tested on.
-  // Not a gate: the checks above are the acceptance mechanism. Reported so an
-  // operator can see a re-tested-runtime bump is due after a DSH update.
+  await containCheck(report, 'services', () => checkServices(options, install, report))
+  // One declaration index for the whole run: the service-method check and the
+  // interface contracts read the same parse of the installed .d.ts files.
+  const typeIndex = await containCheck(report, 'interfaces', () => buildTypeMemberIndex(install.modulesDir))
+  if (typeIndex !== undefined) {
+    await containCheck(report, 'service-methods', () => checkServiceMethods(options, install, report, typeIndex))
+  }
+  await containCheck(report, 'tool-schemas', () => checkToolSchemas(options, report, importInstalled))
   result.testedDsh = artifacts?.bundlePackage?.dsh?.testedDsh ?? null
   result.testedDshMatchesInstalled = result.testedDsh === null ? null : result.testedDsh === install.version
+  result.baseline = await containCheck(report, 'baseline', () => checkBaseline(report, install, artifacts))
+    ?? { expected: TESTED_DSH_VERSION, installed: install.version, artifact: result.testedDsh, ok: false }
+  if (typeIndex !== undefined) {
+    await containCheck(report, 'interfaces', () => checkInterfaces(report, install, typeIndex))
+  }
   result.ok = report.failures.length === 0
   result.summary = result.ok
     ? `PASS: preset surface agrees with installed ${DSH_PACKAGE} ${install.version} (${install.via}; surface ${result.surfaceDigest.slice(0, 12)})`
@@ -1663,6 +1469,8 @@ function emit(options, result) {
   lines.push(`  resolved:   ${result.resolvedVia ?? 'FAILED'}`)
   lines.push(`  surface:    ${result.surfaceDigest ?? '(unavailable)'}  (sha256 of installed @deepseek-ai name@version set)`)
   lines.push(`  tested on:  ${result.testedDsh ?? '(not declared)'}${result.testedDshMatchesInstalled === false ? '  (installed runtime differs — re-verify and bump dsh.testedDsh)' : ''}`)
+  if (result.baseline) lines.push(`  baseline:   ${result.baseline.ok ? 'ok' : 'MISMATCH'}  expected=${result.baseline.expected} installed=${result.baseline.installed} artifact=${result.baseline.artifact ?? '(none)'}`)
+  if (Array.isArray(result.versions) && result.versions.length > 1) lines.push(`  versions:   ${result.versions.map((entry) => `${entry.version} (${entry.via})`).join(', ')}`)
   lines.push(`  composition:${result.composition}`)
   for (const check of result.checks) {
     const detailKeys = Object.keys(check).filter((key) => key !== 'id' && key !== 'ok')

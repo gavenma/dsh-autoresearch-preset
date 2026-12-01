@@ -40,11 +40,15 @@ The workspace `.research-agent/` directory is the single runtime artifact root f
   failure, and an empty declared category adds no per-item drift noise (the
   derived list is recorded once). When `declared` is omitted at acceptance,
   the node contract's `outputContract` fills it automatically.
-- **Blind judging:** `autoresearch_anonymize_candidates` returns flat typed
-  dispatch primitives per judge (`judgePacketPath`, `judgePacketHash`,
-  `pass`, `judge`, `judgeCount`, `runDigest`, `contextDigest`) with integer
-  zero-based passes; pass them verbatim to `autoresearch_run_role`. Never
-  re-derive paths or maps.
+- `autoresearch_anonymize_candidates` returns one flat dispatch per judge.
+  Pass `judgePacketPath`, `judgePacketHash`, `judgeMapHash`, `pass`, `judge`,
+  `judgeCount`, `runDigest`, and `contextDigest` verbatim to
+  `autoresearch_run_role`. For Linear-backed role tasks, supply the fresh
+  Linear digest separately as `nodeContextDigest`. Pass and judge indices are
+  zero-based. Promote the complete judge `outputRef` to
+  `pass_NN/judge_NN.md` with `autoresearch_promote_artifact`. Then call
+  `autoresearch_parse_ranking` with `runDir`, the same `outputRef`, and the
+  exact original flat dispatch. The last `RANKING:` line wins.
 - **Hashing is bytes-first.** Every published and closure file is SHA-256'd
   over its raw bytes; text is decoded only where content itself is scanned. A
   binary a build legitimately needs (a local font cache, a data file) is a
@@ -87,19 +91,21 @@ The workspace `.research-agent/` directory is the single runtime artifact root f
   `autoresearch_build_probe`, and `autoresearch_project_status`) and the
   `linear_*` tools (including
   `linear_create_project`, `linear_create_issue`, `linear_build_probe`,
-  and the `projectId` filter on `linear_list_issues`). The preset must register
-  exactly one usable search provider and one usable fetch provider when
-  `externalResearch=true`; `autoresearch_dependency_check` and
-  `autoresearch_dependency_preflight` report these as separate checks
-  (multiple registered web-fetch providers is a named ambiguity blocker,
-  never a silent degraded result). Backend preset edits require a preset
+  and the `projectId` filter on `linear_list_issues`). The host owns web provider
+  selection: the preset must have at least one registered provider per capability
+  when `externalResearch=true`, and several providers are normal rather than an
+  ambiguity. `autoresearch_dependency_check` and
+  `autoresearch_dependency_preflight` report inventory and the seam's credential
+  readiness as separate checks (empty inventory blocks; not-ready is a warning;
+  a call-time selection failure surfaces its structured `WebError`). Backend
+  preset edits require a preset
   remount/new session. After any preset edit, run `autoresearch_build_probe`
   and `linear_build_probe`: both must report the same candidate aggregate
   build ID and `graphMatches:true` (a mismatch means the session runs a stale
   generation — start a new blank research session).
-- Linear credentials for the Linear path (`LINEAR_API_KEY`; `linear_whoami`
-  verifies). Local-only projects work without Linear: skip Linear steps —
-  `autoresearch_project_status` still drives the DAG.
+- Linear is the default workflow authority and requires `LINEAR_API_KEY`.
+  Verify access with `linear_whoami`. Skip Linear steps only when the user
+  explicitly chose local authority when starting the project.
 - Artifact root: internal plans, receipts, packets, and runs live under hidden
   `.research-agent/`; user-facing deliverables are published only when the
   project contract exposes them, under `outputs/<projectId>/`. The visible
@@ -204,7 +210,7 @@ Rules:
   "projectId": "demo-proj",
   "marker": "autoresearch-project:demo-proj",
   "createdAt": "...", "updatedAt": "...",
-  "project": { "linearProjectId": "", "url": "", "createdAt": "" },
+  "project": { "completionAuthority": "linear", "linearProjectId": "", "url": "", "createdAt": "" },
   "integrationRevision": 1,
   "nodes": {
     "lit-review": {
@@ -238,34 +244,30 @@ description (machine-owned block); `state.json` stores only the
    written only after plan-mode approval and only as a new revision after an
    approved discovery. Never rewrite it silently; never let Linear or state
    edits flow back into it.
-2. **`state.json` is the mutable operational journal** (node statuses, Linear
-   ids, run dirs, receipts, causal holds, integration epoch/LKG). The
-   coordinator persists transitions through `autoresearch_node_transition`;
-   `autoresearch_project_status` reads it and its only mutation is the
-   idempotent comment-cursor advance.
-3. **Linear is the operational projection and scheduling surface, and — for
-   Linear-backed projects — its `Current Node Context` is authoritative
-   current-work context.** Mutations are recorded first in the local
-   `linear-sync/` WAL/outbox and reconciled by
-   marker, digest, and read-back. Use `linear_sync_plan_relations` for
-   approved DAG edges and `linear_project_node` for focused transitions;
-   `linear_sync_reconcile` dead-letters after its bounded retry ceiling.
-4. **Local-only projects never call Linear.** Linear outages pause normal
-   progression with a clear unavailable result — never silently downgraded to
-   a different project mode.
-5. **Work advances only while you (the coordinator) have an active turn.**
-   Resuming after interruption: reconcile the outbox first, refresh the graph,
-   then call `autoresearch_project_status` and follow each node's
-   `nextAction`.
+2. **A project binds once to one workflow authority.** Use Linear by default.
+   Select the local journal only when the user explicitly chooses local-only
+   workflow at project creation. Local-only projects never call Linear.
+   Linear outages pause progression with no authority switch or fallback.
+3. **In a Linear project, Linear owns workflow completion and current-work
+   context.** The local `state.json` journal records run pointers, receipts,
+   pending intent, causal holds, and confirmed completion for DAG readiness.
+   Linear writes use the `linear-sync/` WAL/outbox and are reconciled by marker,
+   digest, and read-back. Use `linear_sync_plan_relations` for approved DAG
+   edges and `linear_project_node` for focused transitions other than
+   completion. `linear_sync_reconcile` dead-letters after its retry ceiling.
+4. **Work advances only while you (the coordinator) have an active turn.**
+   In a Linear project, reconcile the outbox and refresh the graph on resume.
+   Call `autoresearch_project_status` and follow each node's `nextAction` in
+   either mode.
 
 ## Permissions (truthful — prompt text is never the boundary)
 
 - Roles run ONLY through `autoresearch_run_role`, and the coordinator never
-  hands roles its own tools. On DSH 0.2.1 a role child's whole composition is
+  hands roles its own tools. On DSH 0.2.2 a role child's whole composition is
   an Agent Preset: the runner derives a child preset per dispatch from the
   resolved role prompt (the preset persona) and that role's resolved tool set
   (the preset's tool composition), registers it with the host preset registry,
-  selects it by id in the `subagents.startActivation` request, and
+  selects it by id in the flat `subagents.startActivation` spec, and
   releases it from the preset roster after teardown (no role presets remain
   registered at rest). The call returns the auditable facts
   (`delegation.mechanism: 'dynamic-agent-preset'`, `delegation.agentPreset`,
@@ -305,12 +307,10 @@ reducer that replaces superseded facts (never concatenates history) and is
 human-readable on the issue itself. Local `state.json` holds only the digest
 pointer.
 
-- **Fresh intake is required.** Before claim/complete/reopen/acceptance of a
-  Linear-backed node, call `linear_get_node_context` and carry the returned
-  `contextDigest` into `autoresearch_node_transition` /
-  `autoresearch_init_run` / `autoresearch_finalize_run`. A newer human
-  comment or edit invalidates a stale digest (the tool fails with a
-  field-specific context-digest mismatch): re-query and reduce.
+- **Fresh intake is required.** Before claim, initialization, acceptance,
+  reopen, or close of a Linear-backed node, call `linear_get_node_context`
+  and pass its `contextDigest` to the lifecycle tool. Reduce new human
+  comments into the current context and read it again before proceeding.
 - **Updates.** `linear_update_node_context` evolves the block through the
   write path: fresh read, expected-digest CAS (a concurrent change returns a
   conflict with the live state instead of being overwritten), user text
@@ -344,15 +344,14 @@ hand-writes the plan.
 
 1. **Recon (coordinator, keep it light):** read the brief(s) and named source
    material, `web_search` for audience context (e.g. panel structure),
-   `linear_workspace_metadata` when Linear is in scope. Do NOT draft the plan.
-2. **Planner draft (`research_planner` role).** Run the confined
-   `research_planner` role via `autoresearch_spawn_role` +
-   `autoresearch_run_role` with the full brief context. It returns a
-   `## Plan rationale` plus a `## Plan JSON` fenced block. Save both under
-   `.research-agent/planning/<projectId>/pass_00/A.md` (plan A) and extract
-   the JSON to `.research-agent/<projectId>.plan-draft.json`; validate it with
-   `autoresearch_plan_validate` (by `path`). `research_planner` is a
-   planning-phase role and must NEVER appear in a node's `roles`.
+   `linear_workspace_metadata` unless the user explicitly chose local-only
+   workflow. Do NOT draft the plan.
+2. **Planner draft.** Call `autoresearch_run_role` for `research_planner`
+   with the full brief. Save its complete `## Plan rationale` and fenced
+   `## Plan JSON` to `.research-agent/planning/<projectId>/pass_00/A.md`.
+   Extract the JSON to `.research-agent/<projectId>.plan-draft.json` and
+   validate by path with `autoresearch_plan_validate`. Reserve
+   `research_planner` for planning.
 3. **Planning refinement loop (AutoReason-style, over the plan itself),** with
    the planning budget from `config.planning` (defaults `numJudges: 2,
    maxPasses: 2, convergenceThreshold: 2`). Planning artifacts live under
@@ -368,16 +367,12 @@ hand-writes the plan.
    - `research_planner` produces plan B (a revision that addresses the
      critique) → `pass_NN/B.md`.
    - `research_synthesizer` merges A + B → `pass_NN/AB.md`.
-   - `autoresearch_anonymize_candidates` (runDir = planning dir, pass N) →
-     parallel blind `research_judge` runs (`numJudges`): pass each judge the
-     returned flat typed primitives, spawn exactly the returned judge count,
-     and never re-derive references → `autoresearch_parse_ranking` per judge
-     → `autoresearch_score_borda` → write `pass_NN/result.json`; update the
-     incumbent and the consecutive-A-wins counter. Derive the anonymization
-     judge count from the same planning budget every pass; the minimal
-     planning `run.json` scaffold is created automatically when the planning
-     directory has none (`planning: true`), a judge-count contradiction fails
-     closed, and real execution runs are never overwritten.
+   - Call `autoresearch_anonymize_candidates` with the planning directory,
+     the exact pass integer, and the configured planning judge count. This
+     bootstraps the planning `run.json` when needed. Dispatch, promote, and
+     parse each judge using the blind judging convention above. Score with
+     `autoresearch_score_borda`, write `pass_NN/result.json`, and update the
+     incumbent and consecutive-A-wins counter.
    - Stop when consecutive A wins ≥ convergenceThreshold or pass ≥ maxPasses.
 4. **Validate + present.** Extract the winner's JSON to
    `.research-agent/<projectId>.plan-draft.json` and run
@@ -386,10 +381,16 @@ hand-writes the plan.
    (further planner/critic passes are allowed); re-validate every revision.
    Never present an invalid plan.
 5. Only after approval:
-   a. Write `plan.json` (canonical shape above) AND an empty `state.json`
-      (`.research-agent/projects/<id>/`) — **before any Linear side effect**.
-   b. `linear_create_project` (approval-gated) → record the receipt
-      (`state.json.project`).
+   a. Write `plan.json` and initialize `state.json` under
+      `.research-agent/projects/<id>/` before any Linear side effect. Set
+      `state.json.project.completionAuthority` to `linear` by default or to
+      `local` only if the user explicitly chose local-only workflow. Keep
+      this choice for the life of the project. For `local`, skip the remaining
+      Linear setup.
+   b. Call `linear_create_project` (approval-gated) and record the receipt's
+      Linear project ID under `state.json.project.linearProjectId`. Keep the
+      same binding on retry. If Linear access or binding is incomplete,
+      pause project execution until setup succeeds.
    c. One `linear_create_issue` per node (marker-reconciled; auto-approved by
       default — see the Linear approval note below). Pass both identities:
       `projectId` is the Linear project UUID returned by
@@ -417,9 +418,11 @@ hand-writes the plan.
 1. `create_goal` (objective = the project; round cap = node count + 2). The
    goal tracks lifecycle/status only — never per-node checkpoints.
 2. Once per active turn, deterministically recompute the ready set:
-   `linear_list_issues(projectId)` → `autoresearch_project_status(projectId,
-   linearIssues)` — the ready set is exactly the nodes whose `dependsOn` are
-   all `done` per the state journal, identical on every replay.
+   for Linear, refresh `linear_list_issues` and pass the result to
+   `autoresearch_project_status`. For local-only, call project status directly.
+   Follow the tool's ready set, which checks live prerequisite completion in
+   Linear mode. A pending completion stays out of the ready set and keeps
+   dependent nodes on hold.
 3. For each ready node, while the turn is active:
    a. Fresh context intake: `linear_get_node_context` (Linear-backed nodes) —
       keep the returned `contextDigest`. When the node's `expectedOutcome`
@@ -434,19 +437,18 @@ hand-writes the plan.
       and `projectId` + `nodeId` so the run binds to `node-contract.json` and
       every role task, acceptance, and finalization binds to the contract
       digest; pass the `contextDigest`).
-   d. The FULL per-node AutoReason loop (section below).
+   d. For integration, continue with Phase 3 through close-out. For other
+      nodes, run the per-node AutoReason loop below.
    e. `autoresearch_record_acceptance` (mechanical receipt: every criterion
       accounted for, waivers need a recorded user decision, non-vacuity
       categories with counts/bytes/SHA-256; content TeX nodes pass the strict
       structural/project-context check — only the assembly merge and the final
       integration master compile; content nodes never compile).
-   f. `autoresearch_publish_preflight` for a TeX or `rebuildable` exposure,
-      then `autoresearch_finalize_run` (rejects contract-bound runs without a
-      current acceptance receipt bound to the node-contract digest;
-      Linear-backed projects additionally require the fresh `contextDigest`;
-      the integration input digest is read from the journal the preflight
-      persisted — never hand-carried from an earlier tool output).
-   g. `autoresearch_redact_check` → posting intent.
+   f. Redact-check any final report intended for Linear.
+   g. Call `autoresearch_close_node` for the accepted active run. For Linear,
+      refresh the current context, reduce new human comments, and supply
+      the latest digest. If completion is pending, refresh the context and
+      retry close-out for this same run.
    **Execution-spec guard:** every role task and every coordinator acceptance
    check MUST include and be derived from the matching immutable `plan.json`
    node's `expectedOutcome`, `acceptance[]`, and `test`. The Linear issue body
@@ -470,26 +472,12 @@ hand-writes the plan.
    run's `comments.md`, then advance the cursor:
    `autoresearch_project_status(projectId, cursor: { "<node>": [ids] })`.
    Feedback reaches the critic and judges exactly once.
-6. **Finalization is receipt-driven, in this order:** post the final with
-   `linear_create_comment` only when `state.json.finalCommentId` is empty, then
-   immediately record its returned id; once acceptance is recorded — and, for
-   a TeX or `rebuildable` exposure, `autoresearch_publish_preflight` reports
-   no violations — call `autoresearch_close_node` ONCE with the done-state
-   context and evidence (it updates the done context, posts the idempotent
-   close comment, marks the journal node `complete`, projects the issue to
-   `Done`, and posts the project-republished evidence event); then call
-   `autoresearch_finalize_run`, which publishes the deliverables and syncs the
-   journal after the publish succeeds. On crash-retry, reconcile the recorded
-   comment id, Linear state, and run status before replaying the next missing
-   side effect — never double-post; every close-out step and finalize are
-   idempotent, so replay only the step that is missing.
 
 ## The per-node AutoReason loop
 
 This is the per-node AutoReason loop; it runs once per node. The integration
 node instead runs the Phase 3 authoring workflow (editor + verifier only, no
-A/B/AB). The coordinator orchestrates; every role runs in a fresh confined
-subagent via `autoresearch_run_role`.
+A/B/AB). The coordinator orchestrates each role via `autoresearch_run_role`.
 
 ### Step 0 — per-node budget confirmation (always)
 
@@ -508,7 +496,9 @@ confirmation:
 - `autoresearch_dependency_check` first (report any warnings), then
   `autoresearch_dependency_preflight` before dispatch: model routes and judge
   panels typed fail-closed (a missing judge panel is a blocker, never a
-  silent local route), web provider ambiguity is a named blocker, TeX tooling
+  silent local route), web readiness (empty inventory blocks; false readiness
+  warns naming the scope; several providers are normal; a call-time `WebError`
+  is surfaced), TeX tooling
   + frozen templates + PDF rasterizer + bibliography styles
   (kpsewhich-resolved; missing/ambiguous styles are named warning findings
   before acceptance) + image tooling for figure nodes + confinement
@@ -525,22 +515,17 @@ Do not spawn any role until the user confirms.
    `pass_00/A.<ext>` (`A.tex` for tex nodes, `A.md` for markdown); set the
    incumbent.
 4. For each pass N (up to the node's maxPasses):
-   - Copy incumbent → `pass_NN/A.md`; checkpoint.
-   - `research_critic` → `pass_NN/critic.md`.
-   - `research_author` (B) → `pass_NN/B.md`.
-   - `research_synthesizer` → `pass_NN/AB.md`.
-   - `autoresearch_anonymize_candidates`; every packet is built in memory and
-     scanned before any file is written — a Candidate/Report A/B/AB identity
-     leak fails closed with zero dispatchable files. Pass the returned flat
-     typed primitives (never free-form paths) to `autoresearch_run_role` for
-     judges; a mismatched pass/candidate set/run digest is rejected before
-     spawn, and a judge context digest mismatch fails with a field-specific
-     error. Judges see only anonymized packets, never maps or original IDs.
-     A missing judge panel fails closed — no silent local route.
-   - Parallel blind `research_judge` (numJudges) → `pass_NN/judge_N.md`.
-   - `autoresearch_parse_ranking` per judge → `autoresearch_score_borda`
-     (records the tied set, configured priority, selected entry/index, and
-     fallback status) → write `pass_NN/result.json`.
+   - Carry the incumbent forward by exact source path and hash. Use the
+     run’s declared `pass_NN/A.<ext>`, `B.<ext>`, and `AB.<ext>` (`tex` for
+     TeX, `md` for Markdown) and `pass_NN/critic.md`. Pass the exact integer
+     `pass` to each role that produces a pass artifact, then promote its
+     selected complete `outputRef` to that artifact’s path.
+   - Run the critic, the node’s logical author for B, and the synthesizer
+     for AB. Then call `autoresearch_anonymize_candidates`. It scans all
+     packets for candidate-identity leaks before writing dispatchable files.
+   - Dispatch the blind judges in parallel. Promote and parse each result
+     using the blind judging convention above, then call
+     `autoresearch_score_borda` and write `pass_NN/result.json`.
    - Parse critic and judge responses with `autoresearch_parse_attribution`.
      Preserve only a strict fenced block with its run-relative transcript
      path, SHA-256, pass, judge index, valid-ranking result, and shared task
@@ -553,28 +538,15 @@ Do not spawn any role until the user confirms.
 5. Stop when stop criteria are met (consecutive-A-wins ≥ convergenceThreshold,
    or pass ≥ maxPasses).
 
-### Lifecycle projection (Linear-backed projects)
-
-Before role work, call `autoresearch_node_transition` with `claim` and a
-lease/run reference (plus the fresh `contextDigest`), then call
-`linear_project_node` with the same focused node and the team-scoped In
-Progress state. When the node's acceptance is recorded (and a TeX or
-`rebuildable` exposure is preflight-clean), call `autoresearch_close_node` once
-with the done-state context and evidence: it persists the local completion and
-projects the done state through the same WAL/outbox, in the one order that
-cannot mark a node done remotely before its local acceptance, artifact and
-ledger receipts are durable; `autoresearch_finalize_run` then publishes and
-merges the journal. On retryable failure, persist `retry` or `hold` locally
-with structured `causalHolds`, then project the matching Linear state/hold.
-Run `linear_sync_reconcile` after any remote error and before resuming.
-
 ### Final reporting
 
-1. `research_reporter` → `final.md`.
-2. `autoresearch_redact_check` on `final.md` (no posting with blocking
-   findings).
-3. Post the final (Linear nodes) or save it (local nodes), then
-   `autoresearch_finalize_run`.
+1. `research_reporter` produces `final.md` when listed in the node’s roles.
+2. Run `autoresearch_redact_check` before supplying any report text as the
+   `commentBody` to `autoresearch_close_node`.
+3. Record acceptance and follow “Publish preflight and close-out.” If the work
+   fails before close-out records completion intent, persist `retry` or `hold`
+   with structured `causalHolds` and project the matching Linear state if bound.
+   Once completion is pending, retry the same close-out.
 
 ### Runtime rules
 
@@ -587,24 +559,22 @@ Run `linear_sync_reconcile` after any remote error and before resuming.
 3. Before role work: `autoresearch_dependency_check`, then
    `autoresearch_dependency_preflight`, then
    `autoresearch_list_role_profiles` once per node.
-4. Before each role, construct a stable `logicalGroupKey` from run/step/pass,
-   role, packet hash, contract digest, and selected route. Call
-   `autoresearch_spawn_role(role, task)` for the profile-aware spawn
-   plan/audit — it reports the child-composition mechanism, persona source,
-   and tool set that dispatch will use, and does not spawn — then call
-   `autoresearch_run_role` exactly once. The runner owns the dispatch-scoped
-   child Agent Preset (resolved role persona + resolved tool set), the
-   activation, same-route bounded retry, complete attempt persistence,
-   cancellation, and disposal. A truncated (`max-tokens`) response is retried
-   as a FRESH child with a continuation-style instruction on the next attempt:
-   the 0.2.1 activation exposes no live child to continue.
-   It returns a bounded preview plus `outputRef {path, hash, length,
-   complete}`; the coordinator must verify `outputRef.complete === true` and
-   promote it with `autoresearch_promote_artifact` (hash-checked,
-   run-confined, same-hash replay idempotent) instead of copying reply text.
-   On timeout the runner returns the recoverable but UNACCEPTED output
-   reference (`complete: false`) and persists the terminal attempt; never
-   auto-accept timeout artifacts.
+4. Call `autoresearch_run_role` with the exact task, run, stable `step`, and
+   integer `pass` for pass artifacts. Bound calls also require a stable
+   `logicalGroupKey` for the run, role, task, step, and pass. Use
+   `autoresearch_spawn_role` to inspect the proposed child composition when
+   needed. Re-enter the same key and effective task to recover the original
+   attempt group. The runner owns bounded retries and persists each attempt.
+   It returns a bounded preview and the durable
+   `outputRef {path, hash, length, complete}`. Promote complete references with
+   `autoresearch_promote_artifact` using the declared run-relative
+   `destinationPath`. Partial and timed-out attempts are diagnostic evidence.
+   - Optional text `expectedPayload` adds a required literal marker or closed
+     language fence such as a JSON fence. The planner requires a fenced JSON
+     object. The integration editor requires three ordered headings and
+     fenced payloads. Extract `## final.tex` (TeX),
+     `## integration-coverage.json` (JSON), and `## integration-notes.json`
+     (JSON) into their named files from the complete recorded response.
 5. Parallel scouts and judges: emit all N `autoresearch_run_role` calls in ONE
    message; collect all N results in the next step. Never background scoring.
 6. After every promoted artifact, call `autoresearch_checkpoint`.
@@ -685,14 +655,13 @@ image-capable model in the deployment config, then re-run
    leaves are `done` (a missing or in-flight leaf blocks it regardless of what
    Linear alone shows). Check `autoresearch_project_status` →
    `integration.ready`.
-2. **Preflight.** `autoresearch_integration_preflight(projectId, nodeStates,
-   findings)` computes the integration input digest over the project contract
-   and every current node contract/output/acceptance hash, persists it as
-   `state.json` `integration.inputDigest`, and classifies findings: editorial
-   (stays local), substantive/conflict (reopen the owning node), scope (block
-   for user review). Any revised node input invalidates an older draft even
-   when the plan revision is unchanged. `autoresearch_finalize_run` reads the
-   persisted digest; never type or copy it from an earlier tool output.
+2. **Integration inputs.** `autoresearch_integration_preflight(projectId,
+   findings)` derives the inputs from the approved DAG’s current accepted
+   runs, persists `integration.inputDigest` in `state.json`, and classifies
+   findings as editorial (stay local), substantive/conflict (reopen the
+   owning node), or scope (block for user review). Changes in accepted node
+   inputs invalidate an older draft even when the plan revision is unchanged.
+   Close-out revalidates and uses the persisted digest.
 3. **Revision routing.** For a substantive/conflict finding:
    `autoresearch_revision_request` creates one idempotent request file and
    returns the marker
@@ -708,9 +677,9 @@ image-capable model in the deployment config, then re-run
    only connective/synthesis prose, and applies the decision rule above.
    Loop until clean:
    a. Editor drafts or revises `final.tex` and its coverage map.
-   b. `autoresearch_render_preview(runDir, pageBudget=…)` builds (if needed)
-      and renders the PDF to per-page PNGs under `<runDir>/preview/`,
-      returning the page count.
+   b. `autoresearch_render_preview(runDir, mainFile, pageBudget)` builds the
+      exact run-relative TeX master when needed and returns its PDF, page
+      images, and page count.
    c. Re-spawn the editor with the rendered page-image paths; it inspects
       every page for page-limit overflow and formatting defects, classifies
       each (editorial vs substantive/conflict), applies editorial fixes, and
@@ -730,23 +699,17 @@ image-capable model in the deployment config, then re-run
    texcount enforces the project word budget, a strict latexmk build passes,
    `.fls` inputs resolve either workspace-locally or under the installed
    TeX's trusted system roots, and hashes are recorded. It is
-   VERIFICATION-ONLY: it builds in owned scratch and does not materialize
-   `final.pdf`. Run `autoresearch_render_preview` when the exposure needs the
-   built PDF — it builds and materializes it on demand; a coordinator that
-   skips it gets an acceptance receipt with no `finalBuild` PDF and a
-   fail-closed finalize that names the recovery step. Re-run
-   `autoresearch_render_preview` once more and confirm the final page count is
-   within budget and no page-limit/formatting defect remains.
-6. **Project acceptance.** Record the integration node acceptance receipt
-   (project criteria PASS or explicitly WAIVED) with
-   `autoresearch_record_acceptance`; run `autoresearch_publish_preflight`
-   until it reports no violations; **post the project final as a comment on
-   the integration node's Linear issue** (settled policy: no project-update
-   mutation exists); complete the node with one `autoresearch_close_node` call
-   (done context + project-republished evidence); then
-   `autoresearch_finalize_run` performs the project publish and journal sync.
-   Complete the goal (`update_goal complete`) — all while the coordinator
-   turn is active.
+   verification-only and builds in owned scratch. Materialize each required
+   TeX build with `autoresearch_render_preview` and review the final rendered
+   pages before acceptance. Run it again after any change to the master or
+   its inputs.
+6. **Project acceptance.** Record integration acceptance with
+   `autoresearch_record_acceptance`. Run `autoresearch_publish_preflight` and
+   fix every violation. Read the latest Linear context if bound, then call
+   `autoresearch_close_node`. Supply any redacted final report in the
+   integration issue’s `commentBody` for a Linear project. Report publication
+   and pending completion separately. Complete the goal once the configured
+   authority has confirmed all required completions.
 
 ## TeX acceptance rules (nodes and integration)
 
@@ -788,16 +751,16 @@ image-capable model in the deployment config, then re-run
 - **Style is proven first.** `autoresearch_tex_style_check(projectId)` compiles
   the declared template(s) or declared packages before content work starts; on
   failure the coordinator asks the user to fix the style/environment first.
-- **The receipt binds to the artifact you accepted, not to the verifier's
-  build.** `finalBuild` records the run-directory source/fls/pdf the
-  coordinator verified; the acceptance tool's own check build runs in owned
-  scratch and records separately as `verificationBuild`. The two legitimately
-  differ (different `SOURCE_DATE_EPOCH`); never substitute one for the other,
-  and treat `finalBuild` as the hash authority for the published artifact.
-  A `rebuildable` project that exposes a PDF needs `final.pdf` materialized in
-  the run directory BEFORE acceptance (`autoresearch_render_preview` builds it
-  on demand, as does the coordinator's own strict build); verification tools
-  never write it.
+- **Bind acceptance to the actual build.** `autoresearch_render_preview`
+  materializes `<stem>.pdf`, `<stem>.fls`, and `<stem>.autoresearch-build.json`
+  for its exact run-relative TeX master. Build and review the same-stem master
+  for every PDF exposed by a TeX project, including when `rebuildable` is
+  false. With `rebuildable: true`, build each exposed TeX master as well.
+  `autoresearch_record_acceptance` records the validated materialized builds
+  in `finalBuilds`, binding the master, PDF, recorder, input byte hashes,
+  build command, and `SOURCE_DATE_EPOCH`. Its scratch check is recorded
+  separately as `verificationBuild`. If build evidence is missing or stale,
+  render the exact master again, review it, then refresh acceptance.
 - The scanner-derived declared needs are the source of truth. When the node
   contract declares no needs, the derived list is recorded once with no
   per-item drift warnings; when a previously non-empty declared list changes,
@@ -808,13 +771,10 @@ image-capable model in the deployment config, then re-run
   `dispositions`) and revision requests reference. Re-accepting an unchanged
   artifact is idempotent (same `outputHash` + `nodeRevision` keeps the
   existing ledger).
-- `autoresearch_finalize_run` on a contract-bound run requires a current
-  acceptance receipt bound to the node-contract digest (and, for
-  Linear-backed projects, the fresh `contextDigest`).
 
-## Output policy (finalize — single source of truth)
+## Output policy
 
-`autoresearch_finalize_run` is one self-consistent finish step. The policy is
+Project publication is
 **exposure-driven and format-agnostic**: publish only the files the contract
 says the user needs, plus the minimal source-support files that keep an
 exposed source usable; everything else stays internal, and format-specific
@@ -838,13 +798,12 @@ source bundle, or nothing at all.
   minimal local closure is published as `source-support` entries even when
   `rebuildable` is false — and a missing input or an unresolved
   `\ref`/`\eqref` target FAILS publication, because the user's source must
-  not be knowingly broken. A PDF-only or Markdown exposure gets no synthetic
-  source closure and no TeX checks at all.
+  not be knowingly broken. PDF-only exposure in a TeX project verifies the
+  accepted PDF build and keeps the source closure internal.
 - **Full rebuild closure is opt-in.** `projectContract.rebuildable: true`
-  (TeX only; requires an exposed `.tex` deliverable) additionally publishes
-  the accepted `finalBuild` recorder closure plus the parsed
-  `\bibliography`/`\addbibresource` union, with every recorded hash
-  re-verified. Outside-root inputs are a non-relocatable failure.
+  requires an exposed TeX master and adds the accepted recorder closure from
+  its matching `finalBuilds` entry and the parsed bibliography union. The
+  publisher re-verifies recorded byte hashes and refuses non-relocatable inputs.
 - **Internal evidence is exposed only by explicit mapping.**
   `projectContract.diagnosticMappings` is an array of exact
   `{ sourcePath, destinationPath }` pairs whose destination must be under
@@ -886,20 +845,13 @@ source bundle, or nothing at all.
 
 ## Publish preflight and close-out
 
-- **Run the preflight before finalize.** For any project that exposes a TeX
-  source or sets `projectContract.rebuildable: true`, call
-  `autoresearch_publish_preflight(projectId, runDir?)` after
-  `autoresearch_record_acceptance` and before `autoresearch_finalize_run`. It
-  runs the SAME pre-publication computation finalize runs, read-only (no
-  journal, state, acceptance, artifact, or Linear mutation), and returns every
-  current violation at once as `violations[]` — stable `rule`, offending
-  `path`, `message`, and the exact `fix` — together with the `trustedRoots`
-  in force, the proposed `entries[]`, the `scannedRoots` used for collision
-  checks, and the acceptance/context facts. Fix all of them, then finalize
-  once. Do not discover closure rules by retrying finalize, and do not change
-  state to probe the gate: the preflight is read-only diagnosis, while
-  `autoresearch_finalize_run` remains the enforcing gate and re-runs the same
-  computation before writing anything.
+- **Run publish preflight first.** For TeX project exposure, including an
+  exposed PDF, TeX source, or `rebuildable: true`, call
+  `autoresearch_publish_preflight(projectId, runDir?)` after recording
+  acceptance and before `autoresearch_close_node`. It reports violations as
+  `rule`, `path`, `message`, and `fix`, plus `entries`, `scannedRoots`, and the
+  `trustedRoots` in force. It is read-only. Resolve the findings before you
+  close. Close-out recomputes and enforces the same publication checks.
 - **Closure rules the preflight enforces:**
   - **Active LaTeX only.** The closure scans active LaTeX only: `%` comments
     and `verbatim`/`\verb` spans are removed before extraction, so a
@@ -934,29 +886,31 @@ source bundle, or nothing at all.
     the journal's node run directories, and the workspace root); destination
     occupancy is checked against `outputs/<projectId>/`. Each colliding path
     names the required action. There is no silent broad scan.
-- **The integration digest is persisted, not hand-carried.**
-  `autoresearch_integration_preflight` persists `integration.inputDigest` to
-  `state.json`; `autoresearch_finalize_run` reads the persisted value when its
-  argument is omitted and fails closed when a supplied value disagrees. Never
-  type, copy, or remember a 64-hex digest from a previous tool output.
-- **One close-out call.** Once acceptance is recorded (and a TeX or
-  `rebuildable` exposure is preflight-clean), `autoresearch_close_node`
-  replaces the six-step Linear close-out choreography: pass the done-state
-  `doneContext` object and the project-republished `evidence`; one call does
-  the fresh context read, the done-context update (bounded CAS retry on a
-  fresh digest each attempt), the idempotent close comment, the
-  `node_transition` completion, the issue state `Done` (by id or resolved
-  name), the project-republished evidence event, and the journal completion,
-  returning one consolidated receipt (`steps[]`, ids, digests, and either the
-  Linear ids or `linear: 'not-bound'`). A failed Linear step must NOT mark the
-  node done; the result names the steps already applied and the retry
-  instruction, and every step is idempotent so re-calling converges. Do not
-  perform the close-out by hand — no separate context update, close comment,
-  state change, evidence event, or `node_transition complete` for a
-  Linear-backed node. `autoresearch_close_node` does not publish:
-  `autoresearch_finalize_run` still performs the project publish and the
-  post-publish journal sync, and posting the node's final deliverable remains
-  the existing `final.md`/`outputs` protocol.
+- **One node close-out.** Call `autoresearch_close_node(projectId, nodeId)`
+  for the accepted active run. `runDir` is an optional assertion of that run.
+  For a Linear-bound node, first read the live `Current Node Context` with
+  `linear_get_node_context`, incorporate new human input, and pass the fresh
+  `contextDigest`. Optionally pass `doneContext`, a redacted `commentBody`,
+  and a completed `stateName` or `stateId` (default `Done`).
+- **Linear confirms completion.** Close-out verifies the active run and
+  acceptance, publishes any integration deliverables, and records durable
+  completion intent. For a Linear project, the journal stays `in_progress`
+  and retains downstream holds while close-out updates the live context,
+  posts deduplicated completion evidence and the close comment, and transitions
+  the issue. Only read-back of the exact completed transition permits the
+  journal to cache `done` and release holds. A local-only project commits
+  completion locally and returns `linear: 'not-bound'`.
+- **Retry pending completion.** `linear.status: 'pending'` means Linear has
+  yet to confirm completion. Report the pending step, re-read the Linear
+  context, and retry `autoresearch_close_node` for the same run with the
+  latest digest. Keep the node out of the ready set. Reuse the accepted
+  output and any committed publication. The close tool owns the completion
+  comment and evidence event.
+- **Standalone finalization.** `autoresearch_finalize_run(runDir)` rejects
+  Linear projects and directs callers to `autoresearch_close_node`. A project
+  with explicit local authority can finalize locally. An unbound per-issue
+  run can use standalone finalization to publish its deliverables and release
+  its lock. Missing bound-run evidence blocks completion.
 
 ## User feedback lifecycle (reopen → repair → reintegrate → republish)
 
@@ -1005,12 +959,12 @@ until a replacement publication succeeds.
    `judgeQuorumBypass` applied only when `userAuthority` was `granted`), and
    the tool returns the one project-republished evidence event to project to
    the Linear integration issue.
-5. **Last-known-good.** `autoresearch_finalize_run` on a successful
-   integration publish records `state.integration.lastKnownGood = {
-   manifestDigest (sha256 of the published MANIFEST.json bytes), inputDigest
-   (the digest the integration preflight persisted; a supplied
-   `integrationInputDigest` must agree with it), publishedAt, runId }`. A
-   failed close/republish leaves LKG and the old publication intact.
+5. **Last-known-good.** A successful integration publish records
+   `state.integration.lastKnownGood = { manifestDigest, inputDigest,
+   publishedAt, runId }`. `manifestDigest` hashes the published MANIFEST.json
+   bytes and `inputDigest` comes from integration preflight. Failed local
+   publication preserves the previous last-known-good. A pending Linear
+   projection preserves the newly committed local publication.
 
 ## Byte-accurate document assembly (assembly nodes)
 
@@ -1060,14 +1014,13 @@ request a decision; only the user's chosen option mutates state.
 
 ## Resume prompt
 
-"Resume the AutoResearch project <projectId>" — then run
-`linear_sync_reconcile` first for the project, refresh the focused Linear
-graph, run `autoresearch_dependency_check` and `autoresearch_project_status`,
-and follow each node's `nextAction`. Before a node turn, call
-`linear_get_node_context` and claim only that node with the fresh digest;
-after acceptance or failure, append the local WAL event, reconcile the
-outbox, project status/causal holds and relations, then recompute readiness.
-Never re-derive a ready set from Linear alone.
+On resume, run `linear_sync_reconcile` first for a Linear project and refresh
+its graph. In either mode, run `autoresearch_dependency_check` and
+`autoresearch_project_status`, then follow each node's `nextAction`. For a
+pending completion, use the same run and a fresh `linear_get_node_context`
+digest to retry `autoresearch_close_node`. For a ready Linear node, claim
+with a fresh context digest. Recompute readiness through project status after
+close-out or failure.
 
 ## Failure handling
 
@@ -1078,6 +1031,10 @@ Never re-derive a ready set from Linear alone.
   (`scripts/migrate-workspace.mjs`) proposes a canonical
   revision and a human approves it. The migrator never silently rewrites an
   approved plan.
+- Migrate existing journals offline before resuming. If an old journal says
+  `done` without confirmed Linear completion, preserve the run, publication,
+  and holds and retry its existing completion with `autoresearch_close_node`
+  and a fresh digest. Keep it out of the ready set.
 - Drift (state/Linear/run mismatch): surface it; never auto-repair `plan.json`.
 - Linear context missing/unavailable: `linear_get_node_context` returns
   `context-missing` (repair the owned block with

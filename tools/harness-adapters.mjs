@@ -6,7 +6,8 @@
 // instead of the deployment default. They are shared rather than duplicated so
 // the two facets cannot drift into different policies.
 //
-// Measured DSH 0.2.0-rc.2 contracts this module is built on:
+// Measured DSH 0.2.2-rc.5 contracts this module is built on (the surfaces were
+// already present in 0.2.0-rc.2 and are unchanged):
 //  - `sandboxPolicy.resolve({ session })` is the only way to obtain a session's
 //    mode and workspace root. Omitting `session` silently yields the deployment
 //    fallback, which is the wrong boundary for a child tool call.

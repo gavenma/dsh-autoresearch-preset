@@ -35,15 +35,15 @@ const plan = canonicalPlan({
   ],
 })
 assert.equal(core.validatePlan(plan).ok, true, JSON.stringify(core.validatePlan(plan).errors))
-const emptyState = createLibraries.projectstate.emptyState(plan)
+const emptyState = createLibraries.projectstate.emptyState(plan, 'local')
 assert.equal(emptyState.kind, 'project-state')
 assert.deepEqual(emptyState.nodes.lit.causalHolds, [])
 assert.equal(emptyState.nodes.lit.projectionStatus, 'none')
-const state = { nodes: { lit: { status: 'done' }, methods: { status: 'todo', causalHolds: [{ blockedBy: ['lit'], reason: 'hold' }] }, intro: { status: 'todo' }, integration: { status: 'todo' } } }
+const state = { project: emptyState.project, nodes: { lit: { status: 'done' }, methods: { status: 'todo', causalHolds: [{ blockedBy: ['lit'], reason: 'hold' }] }, intro: { status: 'todo' }, integration: { status: 'todo' } } }
 assert.deepEqual(createLibraries.projectstate.downstreamClosure(plan, 'lit'), ['intro', 'integration'])
 assert.deepEqual(createLibraries.projectstate.readySet(plan, state), ['intro'])
 assert.equal(createLibraries.projectstate.hasCausalHold(state.nodes.methods), true)
-assert.deepEqual(createLibraries.projectstate.readySet(plan, { nodes: { lit: { status: 'done' }, methods: { status: 'todo' }, intro: { status: 'todo' }, integration: { status: 'todo' } } }), ['methods', 'intro'])
+assert.deepEqual(createLibraries.projectstate.readySet(plan, { project: emptyState.project, nodes: { lit: { status: 'done' }, methods: { status: 'todo' }, intro: { status: 'todo' }, integration: { status: 'todo' } } }), ['methods', 'intro'])
 
 const attribution = {
   upstreamNodeId: 'lit', evidenceClass: 'waived-criterion', criterionId: 'LR-03', affectedCriterionId: 'INTRO-02',
@@ -118,7 +118,8 @@ const lifecycleFops = {
 const projectRoot = path.join(lifecycleDir, '.research-agent', 'projects', plan.projectId)
 await fs.mkdir(projectRoot, { recursive: true })
 await fs.writeFile(path.join(projectRoot, 'plan.json'), JSON.stringify(plan))
-const initial = createLibraries.projectstate.emptyState(plan)
+const initial = createLibraries.projectstate.emptyState(plan, 'local')
+initial.project.completionAuthority = 'linear'
 initial.project.linearProjectId = 'linear-project-1'
 await fs.writeFile(path.join(projectRoot, 'state.json'), JSON.stringify(initial))
 const claimedDigest = 'a'.repeat(64)
@@ -142,8 +143,8 @@ const localDir = await fs.mkdtemp('/tmp/autoresearch-local-only-')
 const localRoot = path.join(localDir, '.research-agent', 'projects', plan.projectId)
 await fs.mkdir(localRoot, { recursive: true })
 await fs.writeFile(path.join(localRoot, 'plan.json'), JSON.stringify(plan))
-await fs.writeFile(path.join(localRoot, 'state.json'), JSON.stringify(createLibraries.projectstate.emptyState(plan)))
-for (const [transition, patch] of [['claim', { leaseId: 'local-lease' }], ['fail', { failureReason: 'local validation failure' }], ['retry', {}], ['complete', {}]]) {
+await fs.writeFile(path.join(localRoot, 'state.json'), JSON.stringify(createLibraries.projectstate.emptyState(plan, 'local')))
+for (const [transition, patch] of [['claim', { leaseId: 'local-lease' }], ['fail', { failureReason: 'local validation failure' }], ['retry', {}]]) {
   const local = await createLibraries.projectstate.transitionNode(lifecycleFops, localDir, plan.projectId, 'lit', transition, patch)
   assert.equal(local.state.nodes.lit.linearProjection, null)
   assert.equal(local.state.nodes.lit.projectionStatus, 'none')

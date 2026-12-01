@@ -1,326 +1,130 @@
-// autoresearch_close_node + the autoresearchLinear facet service (issue §7).
-//
-// The defect this pins: completing a Linear-backed node was a six-step manual
-// choreography (context write with CAS retries, digest re-read recovery cache,
-// fresh-marker comment, journal transition, issue state, evidence event) whose
-// failure modes were distinct and undocumented. One idempotent close-out
-// operation must exist, and it must be:
-//   - journal-only for non-Linear projects, with canonical fields only (the
-//     journal node schema has `receipts`; a `receipt` object corrupted it);
-//   - ordered (context read -> context CAS write -> comment -> state -> evidence
-//     -> journal LAST) and fail closed (a failed Linear step never marks the
-//     journal done);
-//   - idempotent-by-construction: the close-comment marker is derived from the
-//     close receipt digest and the evidence marker from a deterministic event
-//     digest, so a partial/retried close converges without duplicates;
-//   - a lazy consumer of the isolated `autoresearchLinear` facet service (never
-//     captured in apply), whose methods share the EXISTING tool implementations.
-//
-// These tests import the src modules directly (AGENTS.md §5: a targeted
-// regression needs no generated bundle; the Lead builds those once).
+// Mounted completion tests exercise the registered tools over a real workspace.
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import test from 'node:test'
+import { promisify } from 'node:util'
 import * as core from '../src/autoresearch-core.mjs'
 import orchestrator, { createLibraries } from '../src/research-orchestrator.mjs'
 import linearPlugin from '../src/linear.mjs'
 
 const { projectstate } = createLibraries
 const NOW = '2026-01-01T00:00:00.000Z'
-const CONTRACT_DIGEST = 'c'.repeat(64)
+const CONTRACT_DIGEST = 'c'.repeat(64) // The standalone Linear facet has no local plan.
 const ACCEPTANCE_HASH = 'd'.repeat(64)
 const OUTPUT_TEXT = 'Alpha deliverable.\n'
-const OUTPUT_HASH = core.sha256Text(OUTPUT_TEXT)
-const tempRoots = []
+const ROOT = '.research-agent'
+const runProcess = promisify(execFile)
+const readJson = (target) => fs.readFile(target, 'utf8').then(JSON.parse)
+const writeJson = (target, value) => fs.writeFile(target, JSON.stringify(value, null, 2) + '\n')
 
-// ── fake fs with version CAS (the journal primitive needs it) ───────────────
-function makeFakeFs() {
+function makeFakeFs({ beforeCompareAndSwap } = {}) {
   const versions = new Map()
-  const versionOf = async (target) => {
-    if (versions.has(target)) return versions.get(target)
-    try { await fs.stat(target); return 1 } catch { return undefined }
-  }
+  const versionOf = async (target) => (await fs.stat(target)).isFile() ? versions.get(target) ?? 1 : 1
   return {
-    async resolve(target, options = {}) {
-      return path.isAbsolute(target) ? target : path.resolve(options.cwd ?? '.', target)
-    },
+    async withPublishLock(_lockPath, task) { return await task() },
+    async resolve(target, options = {}) { return path.resolve(options.cwd ?? '.', target) },
     async readText(target) { return await fs.readFile(target, 'utf8') },
     async readBytes(target) { return await fs.readFile(target) },
     async writeText(target, content, mode = {}) {
       await fs.mkdir(path.dirname(target), { recursive: true })
-      const before = await versionOf(target)
-      if (mode?.kind === 'createIfAbsent') {
-        await fs.writeFile(target, content, { flag: 'wx' })
-      } else {
-        if (mode?.kind === 'replaceIfVersion' && before !== mode.version) {
+      if (mode.kind === 'replaceIfVersion') {
+        const concurrentContent = await beforeCompareAndSwap?.(target)
+        if (concurrentContent !== undefined) {
+          versions.set(target, (await versionOf(target)) + 1)
+          await fs.writeFile(target, concurrentContent)
+        }
+        if (await versionOf(target) !== mode.version) {
           throw Object.assign(new Error('file changed since it was read'), { code: 'FS_STALE_VERSION' })
         }
-        await fs.writeFile(target, content)
       }
-      versions.set(target, (before ?? 0) + 1)
+      await fs.writeFile(target, content, mode.kind === 'createIfAbsent' ? { flag: 'wx' } : undefined)
+      versions.set(target, (versions.get(target) ?? 1) + 1)
     },
     async stat(target) {
-      try { const info = await fs.stat(target); return { version: await versionOf(target) ?? 1, type: info.isDirectory() ? 'directory' : 'file', size: info.size } } catch { return undefined }
-    },
-    async listDir(target) {
-      try { return (await fs.readdir(target, { withFileTypes: true })).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' })) } catch { return [] }
-    },
-  }
-}
-
-// ── one project fixture on disk (plan + journal + optional bound run) ──────
-async function setupProject({ projectId, linear, withRun = true, nodeStatus = 'in_progress' }) {
-  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-close-node-'))
-  tempRoots.push(baseDir)
-  const projectDir = path.join(baseDir, '.research-agent', 'projects', projectId)
-  await fs.mkdir(projectDir, { recursive: true })
-  const plan = {
-    kind: 'plan',
-    projectId,
-    projectName: 'Close node fixture',
-    revision: 1,
-    approvedAt: NOW,
-    integrationId: 'integration',
-    projectContract: { goal: 'Close the node.', deliverables: [], acceptance: [{ id: 'P-01', text: 'Done.', required: true }], wordBudget: null, rebuildable: false, diagnosticMappings: [] },
-    nodes: [
-      { id: 'alpha', title: 'Alpha', dependsOn: [] },
-      { id: 'integration', title: 'Integration', dependsOn: ['alpha'] },
-    ],
-  }
-  const runDirRel = '.research-agent/runs/alpha/run-1'
-  const runDirAbs = path.join(baseDir, runDirRel)
-  await fs.writeFile(path.join(projectDir, 'plan.json'), JSON.stringify(plan, null, 2) + '\n')
-  const state = projectstate.emptyState(plan)
-  state.project = { linearProjectId: linear ? 'LP-1' : '', url: '', createdAt: '' }
-  Object.assign(state.nodes.alpha, { status: nodeStatus, issueId: linear ? 'ISS-1' : '', runDir: runDirRel, runStatus: '', receipts: [] })
-  await fs.writeFile(path.join(projectDir, 'state.json'), JSON.stringify(state, null, 2) + '\n')
-  let acceptance = null
-  if (withRun) {
-    await fs.mkdir(runDirAbs, { recursive: true })
-    await fs.writeFile(path.join(runDirAbs, 'node-contract.json'), JSON.stringify({
-      kind: 'node-contract',
-      projectId,
-      nodeId: 'alpha',
-      planRevision: 1,
-      artifactFormat: 'markdown',
-      contractDigest: CONTRACT_DIGEST,
-      contract: { outputContract: { artifactPath: 'output.md' } },
-    }, null, 2) + '\n')
-    await fs.writeFile(path.join(runDirAbs, 'output.md'), OUTPUT_TEXT)
-    acceptance = {
-      kind: 'acceptance-receipt',
-      projectId,
-      nodeId: 'alpha',
-      nodeContractDigest: CONTRACT_DIGEST,
-      outputHash: OUTPUT_HASH,
-      overall: 'PASS',
-      receiptHash: ACCEPTANCE_HASH,
-      issuedAt: '2026-01-02T00:00:00.000Z',
-    }
-    await fs.writeFile(path.join(runDirAbs, 'acceptance.json'), JSON.stringify(acceptance, null, 2) + '\n')
-    await fs.writeFile(path.join(runDirAbs, 'run.json'), JSON.stringify({ projectId, nodeId: 'alpha', runId: 'run-1', issueId: linear ? 'ISS-1' : '', status: 'complete' }, null, 2) + '\n')
-  }
-  const expectedReceipts = withRun ? [ACCEPTANCE_HASH, OUTPUT_HASH, runDirRel + '/acceptance.json'] : []
-  return { baseDir, projectDir, runDirRel, runDirAbs, expectedReceipts, acceptance }
-}
-
-function readJournal(projectDir) {
-  return fs.readFile(path.join(projectDir, 'state.json'), 'utf8').then(JSON.parse)
-}
-
-function makeExec(baseDir) {
-  return { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } } } }
-}
-
-// ── the orchestrator facet, mounted once; fs/facet read lazily per scenario ─
-// `apply` captures `ctx.get('fs')` once, so hand it a facade that delegates to
-// the scenario's fake fs — exactly how a real mount behaves (same service).
-const registered = new Map()
-const env = { fs: null, linear: undefined, subprocess: undefined }
-const fsFacade = {
-  resolve: (...args) => env.fs.resolve(...args),
-  readText: (...args) => env.fs.readText(...args),
-  readBytes: (...args) => env.fs.readBytes(...args),
-  writeText: (...args) => env.fs.writeText(...args),
-  stat: (...args) => env.fs.stat(...args),
-  listDir: (...args) => env.fs.listDir(...args),
-}
-env.fs = fsFacade
-// `apply` captures the subprocess seam once, so delegate to the scenario's fake
-// (init_run needs /bin/mkdir; the close paths themselves need no command).
-const subprocessFacade = {
-  resolveExecutable: (...args) => env.subprocess.resolveExecutable(...args),
-  spawn: (...args) => env.subprocess.spawn(...args),
-}
-orchestrator.apply({
-  get(name) {
-    if (name === 'fs') return fsFacade
-    if (name === 'subprocess') return subprocessFacade
-    if (name === 'tools') return { register(definition) { registered.set(definition.name, definition) } }
-    if (name === 'autoresearchLinear') return env.linear
-    return undefined
-  },
-})
-const invoke = (name, args, baseDir) => registered.get(name).execute(args, makeExec(baseDir))
-
-// A confined-runner double that can only create directories (what init_run needs
-// from the subprocess seam). Returns realistic spawn handles so the policy
-// wrapper observes ordinary command outcomes.
-function makeMkdirSubprocess() {
-  return {
-    async resolveExecutable(name) { return name },
-    spawn({ argv }) {
-      const done = (async () => {
-        if (argv[0] === '/bin/mkdir') { await fs.mkdir(argv[argv.length - 1], { recursive: true }); return { exitCode: 0 } }
-        return { exitCode: 127 }
-      })()
-      return {
-        done,
-        collected: { stdout: { readFrom: async () => ({ text: '' }) }, stderr: { readFrom: async () => ({ text: '' }) } },
+      try {
+        const info = await fs.stat(target)
+        return { version: await versionOf(target), type: info.isDirectory() ? 'directory' : 'file', size: info.size }
+      } catch (error) {
+        if (error.code === 'ENOENT') return undefined
+        throw error
       }
     },
+    async lstat(target, { cwd } = {}) {
+      try {
+        const info = await fs.lstat(path.resolve(cwd ?? '.', target))
+        return { type: info.isSymbolicLink() ? 'symlink' : info.isDirectory() ? 'directory' : 'file' }
+      } catch (error) {
+        if (error.code === 'ENOENT') return undefined
+        throw error
+      }
+    },
+    async listDir(target) {
+      return (await fs.readdir(target, { withFileTypes: true })).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' }))
+    },
+    async remove(target) { await fs.rm(target, { force: true }) },
   }
 }
 
-// A canonical plan that validatePlan accepts, so init_run can contract-bind.
-function canonicalFixturePlan(projectId) {
+const subprocess = {
+  async resolveExecutable(name) { return name },
+  spawn({ argv, cwd }) {
+    const outcome = runProcess(argv[0], argv.slice(1), { cwd }).then(
+      ({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
+      ({ code, stdout, stderr }) => ({ exitCode: typeof code === 'number' ? code : 127, stdout, stderr }),
+    )
+    return {
+      done: outcome.then(({ exitCode }) => ({ exitCode })),
+      collected: {
+        stdout: { readFrom: async () => ({ text: (await outcome).stdout ?? '' }) },
+        stderr: { readFrom: async () => ({ text: (await outcome).stderr ?? '' }) },
+      },
+    }
+  },
+}
+
+function mount(baseDir, fileService) {
+  const tools = new Map()
+  const mounted = { linear: undefined }
+  orchestrator.apply({
+    get(name) {
+      if (name === 'fs') return fileService
+      if (name === 'subprocess') return subprocess
+      if (name === 'autoresearchLinear') return mounted.linear
+      if (name === 'tools') return { register(definition) { tools.set(definition.name, definition) } }
+      return undefined
+    },
+  })
+  const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } } } }
+  mounted.invoke = (name, args) => tools.get(name).execute(args, exec)
+  return mounted
+}
+
+function fixturePlan(projectId, deliverables, integrationOnly) {
+  const budget = { numScouts: 0, numJudges: 0, maxPasses: 1, convergenceThreshold: 1 }
   return {
     kind: core.PLAN_KIND,
     projectId,
-    projectName: 'Claim fixture',
+    projectName: 'Completion fixture',
     revision: 1,
     approvedAt: NOW,
     integrationId: 'integration',
-    projectContract: { goal: 'Claim fixture.', deliverables: [], acceptance: [{ id: 'P-01', text: 'Done.', required: true }], test: '', wordBudget: null, rebuildable: false, diagnosticMappings: [] },
+    projectContract: { goal: 'Complete alpha.', deliverables, acceptance: [{ id: 'P-01', text: 'Done.', required: true }], test: '', wordBudget: null, rebuildable: false, diagnosticMappings: [] },
     nodes: [
-      { id: 'alpha', title: 'Alpha', expectedOutcome: 'Alpha done.', kind: 'research', artifactFormat: 'markdown', roles: ['research_author'], acceptance: [{ id: 'A-01', text: 'Done.', required: true }], test: '', outputContract: { artifactPath: 'output.md' }, budget: { numScouts: 0, numJudges: 0, maxPasses: 1, convergenceThreshold: 1 }, dependsOn: [] },
-      { id: 'integration', title: 'Integration', expectedOutcome: 'All integrated.', kind: 'integration', artifactFormat: 'tex', roles: ['research_integration_editor', 'research_integration_verifier'], acceptance: [{ id: 'I-01', text: 'Done.', required: true }], test: '', outputContract: { artifactPath: 'output.tex', texMode: 'standalone' }, budget: { numScouts: 0, numJudges: 0, maxPasses: 1, convergenceThreshold: 1 }, dependsOn: ['alpha'] },
+      ...(!integrationOnly ? [{
+        id: 'alpha', title: 'Alpha', expectedOutcome: 'Alpha done.', kind: 'research', artifactFormat: 'markdown', roles: ['research_author'],
+        acceptance: [{ id: 'A-01', text: 'Done.', required: true }], test: '', outputContract: { artifactPath: 'output.md' }, budget, dependsOn: [],
+      }] : []),
+      {
+        id: 'integration', title: 'Integration', expectedOutcome: 'All integrated.', kind: 'integration', artifactFormat: 'tex', roles: ['research_integration_editor', 'research_integration_verifier'],
+        acceptance: [{ id: 'I-01', text: 'Done.', required: true }], test: '', outputContract: { artifactPath: 'output.tex', texMode: 'standalone' }, budget, dependsOn: integrationOnly ? [] : ['alpha'],
+      },
     ],
   }
 }
 
-// ══ 1. non-Linear project: journal-only close, canonical fields only ════════
-{
-  const projectId = 'close-local'
-  const fx = await setupProject({ projectId, linear: false })
-  env.fs = makeFakeFs()
-  env.linear = undefined
-  const base = {
-    projectId,
-    nodeId: 'alpha',
-    baseDir: fx.baseDir,
-    doneContext: { completed: [{ id: 'a1', text: 'Alpha artifact accepted.', evidence: ACCEPTANCE_HASH }] },
-    evidence: { type: 'project-republished', summary: 'Alpha closed locally.' },
-  }
-  const result = await invoke('autoresearch_close_node', base, fx.baseDir)
-  assert.equal(result.ok, true, 'a non-Linear close must succeed without any Linear facet: ' + JSON.stringify(result))
-  assert.equal(result.linear, 'not-bound')
-  assert.equal(result.journal.status, 'done')
-  assert.deepEqual(result.journal.receipts, fx.expectedReceipts, 'receipts must be derived exactly as finalize derives them')
-  assert.equal(result.journal.contextDigest, null, 'a non-Linear close records no context digest')
-  assert.ok(result.receiptDigest, 'the consolidated receipt carries its digest')
-
-  const journal = await readJournal(fx.projectDir)
-  assert.equal(journal.nodes.alpha.status, 'done')
-  assert.deepEqual(journal.nodes.alpha.receipts, fx.expectedReceipts)
-  assert.equal(journal.nodes.alpha.runStatus, 'complete', 'a contract-bound close records the canonical completion fields')
-  assert.equal('receipt' in journal.nodes.alpha, false, 'the journal node must never carry a non-canonical receipt object')
-  assert.equal(core.validateRecord(journal).ok, true, 'the journal must still validate after the close: ' + core.validateRecord(journal).errors.join(' '))
-
-  // Replay converges: same journal shape, no corruption, no duplicate receipts.
-  const replay = await invoke('autoresearch_close_node', base, fx.baseDir)
-  assert.equal(replay.ok, true)
-  assert.deepEqual(replay.journal.receipts, fx.expectedReceipts)
-  const journalAfterReplay = await readJournal(fx.projectDir)
-  assert.equal('receipt' in journalAfterReplay.nodes.alpha, false)
-  assert.equal(core.validateRecord(journalAfterReplay).ok, true)
-
-  // ── unbound legacy run (no node-contract.json): receipts=[] and transition ─
-  const legacyProjectId = 'close-local-legacy'
-  const legacy = await setupProject({ projectId: legacyProjectId, linear: false, withRun: false })
-  env.fs = makeFakeFs()
-  const legacyPlan = { kind: 'plan', projectId: legacyProjectId, integrationId: 'integration', nodes: [{ id: 'alpha' }, { id: 'integration' }] }
-  const legacyState = projectstate.emptyState(legacyPlan)
-  legacyState.project = { linearProjectId: '', url: '', createdAt: '' }
-  Object.assign(legacyState.nodes.alpha, { status: 'in_progress', runDir: '.research-agent/runs/alpha/legacy' })
-  await fs.writeFile(path.join(legacy.projectDir, 'state.json'), JSON.stringify(legacyState, null, 2) + '\n')
-  const legacyResult = await invoke('autoresearch_close_node', {
-    projectId: legacyProjectId,
-    nodeId: 'alpha',
-    baseDir: legacy.baseDir,
-    doneContext: { remaining: [] },
-    evidence: { type: 'project-republished', summary: 'Legacy close.' },
-  }, legacy.baseDir)
-  assert.equal(legacyResult.ok, true)
-  assert.deepEqual(legacyResult.journal.receipts, [], 'an unbound legacy run records empty receipts')
-  assert.equal((await readJournal(legacy.projectDir)).nodes.alpha.status, 'done')
-
-  // A close that can derive no receipt from the run must PRESERVE the receipts
-  // the journal already records (finalize is their canonical writer) — never
-  // overwrite them with [].
-  const preserveProjectId = 'close-local-preserve'
-  const preserve = await setupProject({ projectId: preserveProjectId, linear: false, withRun: false })
-  env.fs = makeFakeFs()
-  const preservePlan = { kind: 'plan', projectId: preserveProjectId, integrationId: 'integration', nodes: [{ id: 'alpha' }, { id: 'integration' }] }
-  const preserveState = projectstate.emptyState(preservePlan)
-  preserveState.project = { linearProjectId: '', url: '', createdAt: '' }
-  const recordedReceipts = [ACCEPTANCE_HASH, 'f'.repeat(64), '.research-agent/runs/alpha/run-1/acceptance.json']
-  Object.assign(preserveState.nodes.alpha, { status: 'in_progress', runDir: '', receipts: recordedReceipts })
-  await fs.writeFile(path.join(preserve.projectDir, 'state.json'), JSON.stringify(preserveState, null, 2) + '\n')
-  const preserved = await invoke('autoresearch_close_node', {
-    projectId: preserveProjectId,
-    nodeId: 'alpha',
-    baseDir: preserve.baseDir,
-    doneContext: { remaining: [] },
-    evidence: { type: 'project-republished', summary: 'Preserve receipts.' },
-  }, preserve.baseDir)
-  assert.equal(preserved.ok, true)
-  assert.deepEqual(preserved.journal.receipts, recordedReceipts, 'journal-recorded receipts are preserved, never clobbered with []')
-  assert.ok(preserved.steps.some((step) => String(step.detail).includes('journal-recorded receipts preserved')))
-}
-
-// ══ 1b. init_run's claim transition records the node's Linear issue id ═════
-// The journal is the authoritative local owner of the Linear identity; close_node
-// resolves journal -> run.json -> fail closed. This pins the claim-transition
-// write that makes the journal authoritative for new Linear-backed runs (it is
-// the existing transition, not a second journal writer).
-{
-  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-claim-linear-'))
-  tempRoots.push(baseDir)
-  env.fs = makeFakeFs()
-  env.subprocess = makeMkdirSubprocess()
-  env.linear = undefined
-  const projectId = 'claim-linear'
-  const projectDir = path.join(baseDir, '.research-agent', 'projects', projectId)
-  await fs.mkdir(projectDir, { recursive: true })
-  const plan = canonicalFixturePlan(projectId)
-  assert.equal(core.validatePlan(plan).ok, true, 'the init_run fixture plan must validate')
-  await fs.writeFile(path.join(projectDir, 'plan.json'), JSON.stringify(plan, null, 2) + '\n')
-  const state = projectstate.emptyState(plan)
-  state.project = { linearProjectId: 'LP-1', url: '', createdAt: '' }
-  await fs.writeFile(path.join(projectDir, 'state.json'), JSON.stringify(state, null, 2) + '\n')
-  const initResult = await invoke('autoresearch_init_run', { projectId, nodeId: 'alpha', issueId: 'ISS-9', issueTitle: 'Alpha', sourceType: 'linear', contextDigest: 'a'.repeat(64), baseDir }, baseDir)
-  assert.ok(initResult.runDir, 'init_run returns the run dir')
-  const claimed = await readJournal(projectDir)
-  assert.equal(claimed.nodes.alpha.issueId, 'ISS-9', 'the claim transition records the node Linear issue id on the journal')
-  assert.equal(claimed.nodes.alpha.status, 'in_progress')
-  assert.equal(core.validateRecord(claimed).ok, true)
-
-  // A local-only run must NOT label its journal entry with a Linear issue id.
-  const localProjectId = 'claim-local'
-  const localDir = path.join(baseDir, '.research-agent', 'projects', localProjectId)
-  await fs.mkdir(localDir, { recursive: true })
-  const localPlan = canonicalFixturePlan(localProjectId)
-  await fs.writeFile(path.join(localDir, 'plan.json'), JSON.stringify(localPlan, null, 2) + '\n')
-  const localState = projectstate.emptyState(localPlan)
-  await fs.writeFile(path.join(localDir, 'state.json'), JSON.stringify(localState, null, 2) + '\n')
-  await invoke('autoresearch_init_run', { projectId: localProjectId, nodeId: 'alpha', issueId: 'LOCAL-A', issueTitle: 'Alpha', sourceType: 'local', baseDir }, baseDir)
-  assert.equal((await readJournal(localDir)).nodes.alpha.issueId, '', 'a local run does not record a Linear issue id')
-  env.subprocess = undefined
-}
-
-// ══ 2. Linear-bound project against a fake autoresearchLinear facet ═════════
 function makeLiveContext(overrides = {}) {
   return core.normalizeContextState({
     nodeId: 'alpha',
@@ -334,211 +138,499 @@ function makeLiveContext(overrides = {}) {
     dependencies: [],
     nextAction: { text: 'close', owner: 'coordinator' },
     evidenceRefs: [],
-    watermark: '2026-01-01T00:00:00.000Z',
+    watermark: NOW,
     lastVerified: { at: NOW, contextDigest: '' },
     ...overrides,
   })
 }
 
-function makeFakeLinearService({ casFailures = 0, onCasFail = null, fail = {} } = {}) {
-  const calls = []
-  const comments = []
-  const evidence = []
-  const holder = { live: makeLiveContext() }
-  let casRemaining = casFailures
-  const service = {
-    calls,
-    comments,
-    evidence,
-    fail,
-    get live() { return holder.live },
+async function setupProject(t, { linear = false, withRun = true, nodeId = 'alpha', deliverables = [], beforeCompareAndSwap } = {}) {
+  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-close-node-'))
+  t.after(() => fs.rm(baseDir, { recursive: true, force: true }))
+  const projectId = 'close-fixture'
+  const projectDir = path.join(baseDir, ROOT, 'projects', projectId)
+  const statePath = path.join(projectDir, 'state.json')
+  const planPath = path.join(projectDir, 'plan.json')
+  const issueId = linear ? 'ISS-1' : 'LOCAL-A'
+  const mounted = mount(baseDir, makeFakeFs({ beforeCompareAndSwap }))
+  const plan = fixturePlan(projectId, deliverables, nodeId === 'integration')
+  const validation = core.validatePlan(plan)
+  assert.equal(validation.ok, true, validation.errors.join('; '))
+  assert.equal(validation.digest, core.planContractDigest(plan))
+  const state = projectstate.emptyState(plan, linear ? 'linear' : 'local')
+  if (linear) Object.assign(state.project, { linearProjectId: 'LP-1', url: '', createdAt: '' })
+  await fs.mkdir(projectDir, { recursive: true })
+  await writeJson(planPath, plan)
+  await writeJson(statePath, state)
+  const args = { projectId, nodeId }
+  const integrationPreflight = (more = {}) => mounted.invoke('autoresearch_integration_preflight', { projectId, ...more })
+  if (nodeId === 'integration') {
+    const result = await integrationPreflight()
+    assert.equal(result.ok, true)
+    assert.equal((await readJson(statePath)).integration.inputDigest, core.computeInputDigest(core.projectContract(plan), []))
+  }
+  const fx = {
+    ...args, mounted, baseDir, plan, statePath, issueId, integrationPreflight,
+    journal: () => readJson(statePath),
+    close: (more = {}) => mounted.invoke('autoresearch_close_node', { ...args, ...more }),
+    transition: (transition) => mounted.invoke('autoresearch_node_transition', { ...args, transition }),
+  }
+  if (!withRun) return fx
+  const contract = validation.contracts[nodeId]
+  const context = makeLiveContext({ nodeId, contract: { planRevision: plan.revision, nodeRevision: 1, contractDigest: contract.digest } })
+  const linearService = linear ? mountLinearDouble({ ...fx, context }) : null
+  const init = await mounted.invoke('autoresearch_init_run', {
+    ...args, issueId, issueTitle: 'Accepted output', sourceType: linear ? 'linear' : 'local',
+    ...(linear ? { contextDigest: core.contextBlockDigest(context) } : {}),
+  })
+  if (linearService) linearService.calls.length = 0
+  const runDir = init.runDir
+  const runPath = path.join(baseDir, runDir, 'run.json')
+  const artifactPath = contract.outputContract.artifactPath
+  const artifact = path.join(baseDir, runDir, artifactPath)
+  const artifactText = nodeId === 'integration'
+    ? '\\documentclass{article}\n\\begin{document}\nIntegration fixture.\n\\end{document}\n'
+    : OUTPUT_TEXT
+  const outputHash = core.sha256Text(artifactText)
+  const receipt = core.acceptanceReceipt({
+    contract, artifactPath, outputHash, nodeRevision: 1, issuedAt: NOW,
+    criteria: contract.acceptance.map(({ id, required }) => ({ id, required, result: 'PASS', evidence: [artifactPath] })),
+  })
+  assert.equal(receipt.overall, 'PASS')
+  const acceptancePath = path.join(baseDir, runDir, 'acceptance.json')
+  await fs.writeFile(artifact, artifactText)
+  await writeJson(acceptancePath, receipt)
+  const claimed = (await fx.journal()).nodes[nodeId]
+  assert.equal(claimed.status, 'in_progress')
+  assert.equal(claimed.issueId, linear ? issueId : '', 'init_run persists only Linear issue ids')
+  return {
+    ...fx, runDir, runPath, artifact, context, receipt, linearService, lockPath: path.join(baseDir, init.lockPath),
+    expectedReceipts: [receipt.receiptHash, outputHash, runDir + '/acceptance.json'],
+    finalize: (more = {}) => mounted.invoke('autoresearch_finalize_run', { runDir, ...more }),
+  }
+}
+
+function assertDone(entry, fx) {
+  assert.equal(entry.status, 'done')
+  assert.equal(entry.runDir, fx.runDir)
+  assert.equal(entry.runStatus, 'complete')
+  assert.deepEqual(entry.receipts, fx.expectedReceipts)
+  assert.match(entry.completionId, /^[0-9a-f]{64}$/)
+  assert.equal('receipt' in entry, false)
+}
+
+test('mounted local finalize and close share canonical, idempotent completion', async (t) => {
+  const fx = await setupProject(t)
+  const finalized = await fx.finalize()
+  assert.equal(finalized.status, 'complete')
+  assert.equal(finalized.linear, 'not-bound')
+  assert.equal(finalized.lockReleased, true)
+  assertDone(finalized.journalSync, fx)
+  const state = await fx.journal()
+  assertDone(state.nodes.alpha, fx)
+  const valid = core.validateRecord(state)
+  assert.equal(valid.ok, true, valid.errors.join('; '))
+  const closed = await fx.close({ runDir: fx.runDir })
+  assert.equal(closed.ok, true)
+  assert.equal(closed.linear, 'not-bound')
+  assert.equal(closed.completionId, finalized.completionId)
+  assertDone(closed.journal, fx)
+  assert.deepEqual(await fx.journal(), state, 'replay must leave the committed journal unchanged')
+})
+
+test('mounted close itself completes the accepted local node', async (t) => {
+  const fx = await setupProject(t)
+  const result = await fx.close()
+  assert.equal(result.ok, true)
+  assert.equal(result.linear, 'not-bound')
+  assertDone((await fx.journal()).nodes.alpha, fx)
+  assert.equal((await readJson(fx.runPath)).status, 'complete')
+})
+
+test('mounted completion refuses no run, a stale revision, a blocked node and generic complete', async (t) => {
+  await t.test('no active run', async (t) => {
+    const fx = await setupProject(t, { withRun: false })
+    const before = await fx.journal()
+    await assert.rejects(fx.close(), /current bound journal run/i)
+    assert.deepEqual(await fx.journal(), before)
+  })
+  for (const [name, patch, error] of [
+    ['superseded node revision', { nodeRevision: 2 }, /superseded node revision/i],
+    ['blocked node', { status: 'blocked' }, /blocked|stale.run/i],
+  ]) {
+    await t.test(name, async (t) => {
+      const fx = await setupProject(t)
+      const state = await fx.journal()
+      Object.assign(state.nodes.alpha, patch)
+      await writeJson(fx.statePath, state)
+      const before = await fs.readFile(fx.runPath, 'utf8')
+      await assert.rejects(fx.close(), error)
+      await assert.rejects(fx.finalize(), error)
+      assert.deepEqual(await fx.journal(), state)
+      assert.equal(await fs.readFile(fx.runPath, 'utf8'), before)
+    })
+  }
+  await t.test('generic complete cannot write Done', async (t) => {
+    const fx = await setupProject(t)
+    const before = await fx.journal()
+    await assert.rejects(fx.transition('complete'), /transition|close_node/i)
+    assert.deepEqual(await fx.journal(), before)
+  })
+})
+
+test('mounted close and finalize refuse a changed or missing accepted artifact', async (t) => {
+  const fx = await setupProject(t)
+  const before = await fx.journal()
+  await fs.writeFile(fx.artifact, 'Modified after acceptance.\n')
+  await assert.rejects(fx.close(), /acceptance|artifact/i)
+  await fs.rm(fx.artifact)
+  await assert.rejects(fx.finalize(), /accepted output is missing or unreadable/i)
+  assert.deepEqual(await fx.journal(), before)
+})
+
+function mountLinearDouble(fx) {
+  const linear = {
+    live: fx.context,
+    calls: [],
+    comments: new Map(),
+    evidence: new Map(),
+    failState: false,
+    delayStateReadback: false,
+    stateType: 'started',
+    humanComments: 0,
+    get digest() { return core.contextBlockDigest(this.live) },
     async readNodeContext(input) {
-      calls.push({ method: 'readNodeContext', issueId: input.issueId, projectId: input.projectId, nodeId: input.nodeId })
-      assert.equal(input.issueId, 'ISS-1', 'close_node must resolve and pass the node issue id')
-      return { ok: true, status: 'ok', nodeId: input.nodeId, nodeIdMismatch: false, context: structuredClone(holder.live), freshness: { contextDigest: core.contextBlockDigest(holder.live) } }
+      this.calls.push('read')
+      assert.equal(input.issueId, fx.issueId)
+      assert.equal(input.projectId, fx.projectId)
+      assert.equal(input.nodeId, fx.nodeId)
+      if (this.stateType === 'completed') await this.onCompletedRead?.()
+      return {
+        ok: true,
+        issue: { id: fx.issueId, projectId: 'LP-1', state: this.stateType === 'completed' ? 'Done' : 'In Progress', stateType: this.stateType },
+        context: structuredClone(this.live),
+        freshness: { contextDigest: this.digest, newHumanComments: this.humanComments },
+      }
     },
     async updateNodeContext(input) {
-      calls.push({ method: 'updateNodeContext', expectedContextDigest: input.expectedContextDigest, digest: core.contextBlockDigest(input.state) })
-      if (fail.update) throw new Error('update transport failed')
-      if (casRemaining > 0) {
-        casRemaining -= 1
-        // Simulate a concurrent writer changing the block AFTER the CAS failed.
-        if (typeof onCasFail === 'function') holder.live = onCasFail(structuredClone(holder.live))
-        throw Object.assign(new Error('LINEAR_CONTEXT_CONCURRENT: fake concurrent change'), { code: 'LINEAR_CONTEXT_CONCURRENT', liveState: structuredClone(holder.live), liveDigest: core.contextBlockDigest(holder.live) })
-      }
-      assert.equal(input.expectedContextDigest, core.contextBlockDigest(holder.live), 'every CAS attempt must use the FRESH live digest')
-      holder.live = structuredClone(input.state)
-      return { ok: true, issueId: input.issueId, nodeId: input.nodeId, contextDigest: core.contextBlockDigest(input.state), eventDigest: 'evt', mutationKey: 'mk', outboxStatus: 'confirmed', recoveryCache: 'cleared', markdown: '' }
+      this.calls.push('context')
+      const entry = (await fx.journal()).nodes[fx.nodeId]
+      assert.equal(entry.status, 'in_progress')
+      assert.equal(entry.projectionStatus, 'pending')
+      assert.equal(input.expectedContextDigest, this.digest)
+      this.live = structuredClone(input.state)
+      return { ok: true, contextDigest: this.digest }
     },
-    async createComment(input) {
-      calls.push({ method: 'createComment', marker: input.idempotencyMarker, body: input.body })
-      if (fail.comment) throw new Error('comment transport failed')
-      const existing = comments.find((comment) => comment.body.includes(input.idempotencyMarker))
-      if (existing) return { ok: true, skipped: true, commentId: existing.id, reason: 'an idempotent comment with the marker already exists' }
-      const comment = { id: 'comment-' + comments.length, body: input.body }
-      comments.push(comment)
-      return { ok: true, success: true, commentId: comment.id, skipped: false }
+    async postEvidenceEvent({ projectId, nodeId, type, summary, at }) {
+      this.calls.push('evidence')
+      assert.equal(at, NOW)
+      const event = core.makeEvidenceEvent({ projectId, nodeId, type, summary, at })
+      this.evidence.set(event.digest, event)
+      return { ok: true, event }
+    },
+    async createComment({ body, idempotencyMarker }) {
+      this.calls.push('comment')
+      if (!this.comments.has(idempotencyMarker)) {
+        this.comments.set(idempotencyMarker, body)
+        if (!core.isAutoresearchComment(body)) this.humanComments++
+      }
+      return { ok: true, commentId: 'comment-' + this.comments.size }
     },
     async updateIssueState(input) {
-      calls.push({ method: 'updateIssueState', stateId: input.stateId, stateName: input.stateName, issueId: input.issueId })
-      if (fail.state) return { ok: true, success: false }
+      this.calls.push('state')
+      assert.equal(input.requireCompleted, true)
+      assert.equal(input.stateName, 'Done')
+      if (this.failState) return { ok: true, success: false }
+      if (!this.delayStateReadback) this.stateType = 'completed'
       return { ok: true, success: true, state: 'Done' }
     },
-    async postEvidenceEvent(input) {
-      calls.push({ method: 'postEvidenceEvent', type: input.type, at: input.at, projectId: input.projectId, issueId: input.issueId, nodeId: input.nodeId })
-      if (fail.evidence) throw new Error('evidence transport failed')
-      const event = core.makeEvidenceEvent({ projectId: input.projectId, nodeId: input.nodeId, type: input.type, summary: input.summary, evidence: input.evidence, at: input.at })
-      const existing = evidence.find((item) => item.digest === event.digest)
-      const base = { event: { digest: event.digest, type: event.type }, marker: core.EVIDENCE_COMMENT_MARKER_PREFIX + event.digest, eventDigest: 'wal-' + event.digest, mutationKey: 'mk2', outboxStatus: 'confirmed' }
-      if (existing) return { ok: true, skipped: true, commentId: 'evidence-comment', ...base }
-      evidence.push(event)
-      return { ok: true, skipped: false, commentId: 'evidence-comment', ...base }
-    },
   }
-  return service
+  fx.mounted.linear = linear
+  return linear
 }
 
-// ── 2a. ordering + bounded CAS retry with a fresh digest per attempt ──────
-{
-  const projectId = 'close-linear-cas'
-  const fx = await setupProject({ projectId, linear: true })
-  env.fs = makeFakeFs()
-  const initialDigest = core.contextBlockDigest(makeLiveContext())
-  const concurrentEdit = (state) => core.normalizeContextState({ ...state, objective: 'A human edited the objective concurrently.' })
-  const concurrentDigest = core.contextBlockDigest(concurrentEdit(makeLiveContext()))
-  assert.notEqual(initialDigest, concurrentDigest, 'the fixture must produce a genuinely different live digest')
-  const service = makeFakeLinearService({ casFailures: 1, onCasFail: concurrentEdit })
-  env.linear = service
-  const closeArgs = {
-    projectId,
-    nodeId: 'alpha',
-    baseDir: fx.baseDir,
-    doneContext: { completed: [{ id: 'a1', text: 'Artifact accepted.', evidence: ACCEPTANCE_HASH }], remaining: [] },
-    evidence: { type: 'project-republished', summary: 'Alpha closed through Linear.' },
-  }
-  const result = await invoke('autoresearch_close_node', closeArgs, fx.baseDir)
-  assert.equal(result.ok, true, 'the close must converge after a concurrent CAS rejection: ' + JSON.stringify(result))
-  assert.deepEqual(service.calls.map((call) => call.method), [
-    'readNodeContext',
-    'updateNodeContext',
-    'readNodeContext',
-    'updateNodeContext',
-    'createComment',
-    'updateIssueState',
-    'postEvidenceEvent',
-  ], 'the ordering is context read -> context CAS -> comment -> state -> evidence; a CAS loss forces ONE fresh re-read before retrying')
-  const updates = service.calls.filter((call) => call.method === 'updateNodeContext')
-  assert.equal(updates[0].expectedContextDigest, initialDigest)
-  assert.equal(updates[1].expectedContextDigest, concurrentDigest, 'the retry must use the FRESH concurrent digest, never the stale one')
-  assert.notEqual(updates[0].expectedContextDigest, updates[1].expectedContextDigest)
-  assert.equal(result.linear.contextDigest, core.contextBlockDigest(service.live), 'the receipt records the committed context digest')
-  assert.equal(result.linear.commentMarker, core.CLOSE_COMMENT_MARKER_PREFIX + result.receiptDigest, 'the close-comment marker is derived from the close receipt digest')
-  assert.equal(result.linear.evidenceAt, fx.acceptance.issuedAt, 'the evidence time defaults to the acceptance receipt issuedAt, not the current clock')
-  assert.equal(result.linear.evidenceAtSource, 'acceptance.issuedAt')
-  assert.match(result.linear.evidenceEventDigest, /^[0-9a-f]{64}$/)
-  assert.equal(service.comments.length, 1)
-  assert.ok(service.comments[0].body.includes(core.CLOSE_COMMENT_MARKER_PREFIX), 'the comment body carries the machine marker')
-  assert.equal(core.isAutoresearchComment(service.comments[0].body), true, 'the preset close comment must classify as MACHINE (the human filter)')
-  assert.equal(result.journal.status, 'done')
-  assert.equal(result.journal.contextDigest, result.linear.contextDigest)
-  assert.deepEqual(result.journal.receipts, fx.expectedReceipts)
-  const journal = await readJournal(fx.projectDir)
-  assert.equal(journal.nodes.alpha.status, 'done')
-  assert.equal(core.validateRecord(journal).ok, true)
-  assert.equal('receipt' in journal.nodes.alpha, false)
+test('mounted Linear close keeps completion pending until readback and resumes from a fresh context', async (t) => {
+  const fx = await setupProject(t, { linear: true })
+  const linear = fx.linearService
+  const initialDigest = linear.digest
+  const before = await fx.journal()
+  const holds = [{ blockedBy: ['alpha'], reason: 'Await confirmed Alpha completion.' }]
+  before.nodes.integration.causalHolds = holds
+  await writeJson(fx.statePath, before)
+  const runBefore = await fs.readFile(fx.runPath, 'utf8')
+  const lockBefore = await fs.readFile(fx.lockPath, 'utf8')
+  await assert.rejects(fx.close({ contextDigest: 'e'.repeat(64) }), /fresh digest|context changed/i)
+  assert.deepEqual(await fx.journal(), before)
 
-  // ── idempotent replay: one comment, one evidence event, same markers ─────
-  const replay = await invoke('autoresearch_close_node', closeArgs, fx.baseDir)
+  linear.humanComments = 1
+  await assert.rejects(fx.close({ contextDigest: initialDigest }), /human comments/i)
+  assert.deepEqual(await fx.journal(), before)
+  linear.humanComments = 0
+  linear.calls.length = 0
+  linear.failState = true
+  const failed = await fx.close({ contextDigest: initialDigest, doneContext: { remaining: [] } })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.linear.status, 'pending')
+  assert.equal(failed.linear.step, 'issue-state', JSON.stringify(failed.linear))
+  assert.match(failed.linear.instruction, /retry/i)
+  assert.match(failed.completionId, /^[0-9a-f]{64}$/)
+  assert.equal(failed.receiptDigest, failed.completionId)
+  const assertPending = async () => {
+    const state = await fx.journal()
+    const partial = state.nodes.alpha
+    assert.equal(partial.status, 'in_progress')
+    assert.equal(partial.runDir, fx.runDir)
+    assert.equal(partial.runStatus, before.nodes.alpha.runStatus)
+    assert.equal(partial.projectionStatus, 'pending')
+    assert.equal(partial.completionId, failed.completionId)
+    assert.deepEqual(state.nodes.integration.causalHolds, holds)
+    assert.equal(await fs.readFile(fx.runPath, 'utf8'), runBefore)
+    assert.equal(await fs.readFile(fx.lockPath, 'utf8'), lockBefore)
+  }
+  await assertPending()
+  assert.deepEqual(linear.calls.filter((item) => item !== 'read'), ['context', 'evidence', 'comment', 'state'])
+  const [[marker, body]] = [...linear.comments]
+  assert.equal(marker, core.CLOSE_COMMENT_MARKER_PREFIX + failed.completionId)
+  assert.equal(core.isAutoresearchComment(body), true)
+  assert.equal(linear.evidence.size, 1)
+
+  // Even when Linear holds the staged target, a retry needs its fresh digest.
+  assert.notEqual(linear.digest, initialDigest)
+  const beforeStaleRetry = await fx.journal()
+  linear.calls.length = 0
+  const stale = await fx.close({ contextDigest: initialDigest })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.linear.status, 'pending')
+  assert.equal(stale.linear.step, 'context-read')
+  assert.deepEqual(linear.calls.filter((item) => item !== 'read'), [])
+  assert.deepEqual(await fx.journal(), beforeStaleRetry)
+
+  // An acknowledged mutation can precede Linear's completed-state readback.
+  linear.live = core.normalizeContextState({ ...linear.live, objective: 'Human edit after failed projection.' })
+  linear.failState = false
+  linear.delayStateReadback = true
+  const unconfirmed = await fx.close({ contextDigest: linear.digest })
+  assert.equal(unconfirmed.ok, false)
+  assert.equal(unconfirmed.linear.status, 'pending')
+  assert.equal(unconfirmed.linear.step, 'projection-commit')
+  assert.match(unconfirmed.linear.error, /Linear.*confirm.*Done/i)
+  assert.equal(unconfirmed.completionId, failed.completionId)
+  await assertPending()
+
+  linear.delayStateReadback = false
+  let confirmedReads = 0
+  linear.onCompletedRead = async () => {
+    confirmedReads++
+    await assertPending()
+  }
+  const recovered = await fx.close({ contextDigest: linear.digest })
+  assert.equal(recovered.ok, true, JSON.stringify(recovered.linear))
+  assert.ok(confirmedReads > 0, 'Linear must report a completed issue before the local commit')
+  assert.equal(recovered.linear.status, 'confirmed')
+  assert.equal(recovered.completionId, failed.completionId)
+  assert.equal(recovered.linear.commentMarker, marker)
+  assert.equal(linear.comments.size, 1)
+  assert.equal(linear.evidence.size, 1)
+  assert.equal(linear.live.objective, 'Human edit after failed projection.')
+  const state = await fx.journal()
+  assertDone(recovered.journal, fx)
+  assertDone(state.nodes.alpha, fx)
+  assert.equal(state.nodes.alpha.projectionStatus, 'confirmed')
+  assert.equal(state.nodes.alpha.contextDigest, linear.digest)
+  assert.deepEqual(state.nodes.integration.causalHolds, [])
+  const completedRun = await fs.readFile(fx.runPath, 'utf8')
+  assert.equal(JSON.parse(completedRun).status, 'complete')
+  assert.equal(recovered.lockReleased, true)
+  await assert.rejects(fs.stat(fx.lockPath), { code: 'ENOENT' })
+
+  linear.onCompletedRead = undefined
+  linear.calls.length = 0
+  const replay = await fx.close({ contextDigest: linear.digest })
   assert.equal(replay.ok, true)
-  assert.equal(replay.linear.commentMarker, result.linear.commentMarker, 'a replay derives the SAME marker')
-  assert.equal(replay.linear.commentId, result.linear.commentId)
-  assert.equal(service.comments.length, 1, 'a replay must not duplicate the close comment')
-  assert.equal(service.evidence.length, 1, 'a replay must not duplicate the evidence event')
-  assert.equal(service.calls.filter((call) => call.method === 'createComment').at(-1).marker, result.linear.commentMarker)
-}
+  assert.equal(replay.linear.status, 'confirmed')
+  assert.equal(replay.completionId, recovered.completionId)
+  assert.deepEqual([...new Set(linear.calls)], ['read'])
+  assert.deepEqual(await fx.journal(), state)
+  assert.equal(await fs.readFile(fx.runPath, 'utf8'), completedRun)
 
-// ── 2b. fail closed: a failed Linear step must not mark the journal done ──
-{
-  const projectId = 'close-linear-failclosed'
-  const fx = await setupProject({ projectId, linear: true })
-  env.fs = makeFakeFs()
-  const service = makeFakeLinearService({ fail: { evidence: true } })
-  env.linear = service
-  const args = {
-    projectId,
-    nodeId: 'alpha',
-    baseDir: fx.baseDir,
-    doneContext: { remaining: [] },
-    evidence: { type: 'project-republished', summary: 'Alpha closed through Linear.' },
+  const ready = await fx.integrationPreflight()
+  assert.equal(ready.allNodesReady, true)
+  assert.match(ready.inputDigest, /^[0-9a-f]{64}$/)
+
+  // Linear can reopen the issue without updating its old Done context block.
+  linear.stateType = 'started'
+  assert.equal(linear.live.status, 'done')
+  linear.calls.length = 0
+  await assert.rejects(fx.close({ contextDigest: linear.digest }), /Linear no longer confirms Done/i)
+  const blocked = await fx.integrationPreflight()
+  assert.equal(blocked.allNodesReady, false)
+  assert.equal(blocked.inputDigest, null)
+  assert.deepEqual([...new Set(linear.calls)], ['read'])
+})
+
+test('mounted Linear finalize directs the bound run to close_node', async (t) => {
+  const fx = await setupProject(t, { linear: true })
+  const linear = fx.linearService
+  const before = await fx.journal()
+  const runBefore = await fs.readFile(fx.runPath, 'utf8')
+  await assert.rejects(fx.finalize({ contextDigest: linear.digest }), /use.*close_node/i)
+  assert.deepEqual(linear.calls, [])
+  assert.deepEqual(await fx.journal(), before)
+  assert.equal(await fs.readFile(fx.runPath, 'utf8'), runBefore)
+
+  const projected = await fx.close({ contextDigest: linear.digest })
+  assert.equal(projected.ok, true, JSON.stringify(projected.linear))
+  assert.equal(projected.linear.status, 'confirmed')
+  assertDone((await fx.journal()).nodes.alpha, fx)
+})
+
+test('mounted Linear integration can resume projection after staging inputs disappear', async (t) => {
+  const fx = await setupProject(t, { linear: true, nodeId: 'integration', deliverables: ['report.md'] })
+  const linear = fx.linearService
+  const report = path.join(fx.baseDir, fx.runDir, 'report.md')
+  const installed = path.join(fx.baseDir, 'outputs', fx.projectId)
+  const manifest = path.join(installed, 'MANIFEST.json')
+  const publishedReport = path.join(installed, 'report.md')
+  const reportText = 'Committed release.\n'
+  const runBefore = await fs.readFile(fx.runPath, 'utf8')
+  await fs.writeFile(report, reportText)
+  linear.failState = true
+  const failed = await fx.close({ contextDigest: linear.digest })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.projectPublish.ok, true)
+  assert.equal(failed.linear.status, 'pending')
+  assert.equal(failed.linear.step, 'issue-state', JSON.stringify(failed.linear))
+  const pending = await fx.journal()
+  assert.equal(pending.nodes.integration.status, 'in_progress')
+  assert.equal(pending.nodes.integration.projectionStatus, 'pending')
+  assert.equal(pending.nodes.integration.completionId, failed.completionId)
+  assert.equal(await fs.readFile(fx.runPath, 'utf8'), runBefore)
+  assert.equal(await fs.readFile(publishedReport, 'utf8'), reportText)
+  const manifestBefore = await fs.readFile(manifest, 'utf8')
+  const manifestDigest = core.sha256Text(manifestBefore)
+  assert.equal(pending.nodes.integration.completionManifestDigest, manifestDigest)
+  assert.equal(pending.integration.lastKnownGood, null)
+  await fs.unlink(report)
+  linear.failState = false
+
+  // Staging may be absent, but the accepted output and installed bytes must
+  // still match their recorded digests on every pending retry.
+  const assertRetryUnchanged = async () => {
+    assert.deepEqual(linear.calls.filter((item) => item !== 'read'), [])
+    assert.deepEqual(await fx.journal(), pending)
+    assert.equal(await fs.readFile(fx.runPath, 'utf8'), runBefore)
   }
-  const failed = await invoke('autoresearch_close_node', args, fx.baseDir)
-  assert.equal(failed.ok, false, 'a failed Linear step must not report success')
-  assert.equal(failed.journal, null, 'the journal step must not run after a failed Linear step')
-  assert.ok(failed.retryInstruction, 'a partial close names the convergence instruction')
-  assert.equal(failed.linear.commentId, 'comment-0', 'the partial receipt names the ids already written')
-  assert.equal(failed.linear.issueState, 'Done', 'the partial receipt names the state already applied')
-  assert.equal(failed.linear.evidenceEventDigest, null)
-  assert.ok(failed.steps.some((step) => step.step === 'evidence' && step.ok === false), 'the failed step is named in the receipt')
-  let journal = await readJournal(fx.projectDir)
-  assert.equal(journal.nodes.alpha.status, 'in_progress', 'FAIL CLOSED: the node is not journal-done')
-  assert.deepEqual(journal.nodes.alpha.receipts, [])
+  for (const [target, original, error] of [
+    [manifest, manifestBefore, /manifest changed/i],
+    [publishedReport, reportText, /publication file changed/i],
+  ]) {
+    linear.calls.length = 0
+    await fs.writeFile(target, original + '\n')
+    const refused = await fx.close({ contextDigest: linear.digest })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.linear.status, 'pending')
+    assert.match(refused.linear.error, error)
+    await assertRetryUnchanged()
+    await fs.writeFile(target, original)
+  }
+  linear.calls.length = 0
+  const artifactBefore = await fs.readFile(fx.artifact, 'utf8')
+  await fs.writeFile(fx.artifact, artifactBefore + '% changed after acceptance\n')
+  await assert.rejects(fx.close({ contextDigest: linear.digest }), /accept|artifact/i)
+  await assertRetryUnchanged()
+  await fs.writeFile(fx.artifact, artifactBefore)
 
-  // Convergence after the fault clears: one comment, one event, journal done.
-  service.fail.evidence = false
-  const retried = await invoke('autoresearch_close_node', args, fx.baseDir)
-  assert.equal(retried.ok, true, 're-calling after the fault converges: ' + JSON.stringify(retried))
-  assert.equal(retried.linear.commentMarker, failed.linear.commentMarker, 'the marker is stable across the partial failure')
-  assert.equal(service.comments.length, 1, 'the replay skipped the already-posted comment instead of duplicating it')
-  assert.equal(service.evidence.length, 1)
-  journal = await readJournal(fx.projectDir)
-  assert.equal(journal.nodes.alpha.status, 'done')
-  assert.equal(core.validateRecord(journal).ok, true)
-}
+  const projected = await fx.close({ contextDigest: linear.digest })
+  assert.equal(projected.ok, true, JSON.stringify(projected.linear))
+  assert.equal(projected.linear.status, 'confirmed')
+  assert.equal(projected.completionId, failed.completionId)
+  const confirmed = await fx.journal()
+  assertDone(confirmed.nodes.integration, fx)
+  assert.equal(confirmed.integration.lastKnownGood.manifestDigest, manifestDigest)
+  assert.equal((await readJson(fx.runPath)).status, 'complete')
+  assert.equal(await fs.readFile(manifest, 'utf8'), manifestBefore)
+  assert.equal(await fs.readFile(publishedReport, 'utf8'), reportText)
+})
 
-// ── 2c. missing facet + bounded CAS ceiling ────────────────────────────────
-{
-  const projectId = 'close-linear-no-facet'
-  const fx = await setupProject({ projectId, linear: true })
-  env.fs = makeFakeFs()
-  env.linear = undefined
-  await assert.rejects(
-    invoke('autoresearch_close_node', {
-      projectId,
-      nodeId: 'alpha',
-      baseDir: fx.baseDir,
-      doneContext: { remaining: [] },
-      evidence: { type: 'project-republished', summary: 'x' },
-    }, fx.baseDir),
-    /autoresearchLinear/,
-    'a Linear-bound close without the facet must fail closed naming the unmounted service',
-  )
-  assert.equal((await readJournal(fx.projectDir)).nodes.alpha.status, 'in_progress', 'no facet means no journal step')
+test('mounted integration preflight requires local accepted upstream evidence', async (t) => {
+  const fx = await setupProject(t)
+  const forgedInputs = { nodeStates: [{ nodeId: fx.nodeId, contractDigest: fx.receipt.nodeContractDigest, outputHash: fx.receipt.outputHash, acceptanceHash: fx.receipt.receiptHash }] }
+  const blocked = await fx.integrationPreflight(forgedInputs)
+  assert.equal(blocked.allNodesReady, false)
+  assert.equal(blocked.state, 'waiting_for_nodes')
+  assert.equal(blocked.inputDigest, null)
+  assert.equal((await fx.journal()).integration.inputDigest, null)
 
-  env.fs = makeFakeFs()
-  env.linear = makeFakeLinearService({ casFailures: 99 })
-  const exhausted = await invoke('autoresearch_close_node', {
-    projectId,
-    nodeId: 'alpha',
-    baseDir: fx.baseDir,
-    doneContext: { remaining: [] },
-    evidence: { type: 'project-republished', summary: 'x' },
-  }, fx.baseDir)
-  assert.equal(exhausted.ok, false, 'CAS thrash must fail closed instead of writing a possibly-stale block')
-  assert.match(exhausted.error, /CAS did not converge/)
-  assert.equal((await readJournal(fx.projectDir)).nodes.alpha.status, 'in_progress')
-}
+  await fx.close()
+  const ready = await fx.integrationPreflight()
+  const expected = core.computeInputDigest(core.projectContract(fx.plan), forgedInputs.nodeStates)
+  assert.equal(ready.allNodesReady, true)
+  assert.equal(ready.inputDigest, expected)
+  assert.equal((await fx.journal()).integration.inputDigest, expected)
+})
+
+test('publication rolls back installed bytes and manifest when the journal CAS loses', async (t) => {
+  let injectConflict
+  const fx = await setupProject(t, {
+    nodeId: 'integration', deliverables: ['report.md'],
+    beforeCompareAndSwap: async (target) => injectConflict?.(target),
+  })
+  const pending = await fx.journal()
+  const runBefore = await fs.readFile(fx.runPath, 'utf8')
+  const report = path.join(fx.baseDir, fx.runDir, 'report.md')
+  const output = path.join(fx.baseDir, 'outputs', fx.projectId)
+  const publishedReport = path.join(output, 'report.md')
+  const manifest = path.join(output, 'MANIFEST.json')
+  await fs.writeFile(report, 'Previous release.\n')
+  const first = await fx.finalize()
+  assert.equal(first.projectPublish.ok, true)
+  const previousGood = (await fx.journal()).integration.lastKnownGood
+  const manifestBefore = await fs.readFile(manifest, 'utf8')
+  assert.equal(previousGood.manifestDigest, core.sha256Text(manifestBefore))
+  assert.equal(await fs.readFile(publishedReport, 'utf8'), 'Previous release.\n')
+
+  // Model a subsequent active attempt with the previous release still committed.
+  pending.integration.lastKnownGood = previousGood
+  await writeJson(fx.statePath, pending)
+  await fs.writeFile(fx.runPath, runBefore)
+  await fs.writeFile(report, 'Replacement release.\n')
+  await fs.writeFile(path.join(output, 'user-notes.txt'), 'Unmanaged file.\n')
+  const newJournal = { ...pending, lastError: 'Concurrent writer completed.' }
+  let casAttempts = 0
+  injectConflict = async (target) => {
+    if (target !== fx.statePath) return undefined
+    casAttempts++
+    assert.equal(await fs.readFile(publishedReport, 'utf8'), 'Replacement release.\n', 'publication must reach the install step before this CAS failure')
+    assert.notEqual(await fs.readFile(manifest, 'utf8'), manifestBefore)
+    return JSON.stringify(newJournal) + '\n'
+  }
+  await assert.rejects(fx.close(), /PROJECT_STATE_CONFLICT/)
+  assert.equal(casAttempts, 1)
+  assert.deepEqual(await fx.journal(), newJournal)
+  assert.equal(await fs.readFile(fx.runPath, 'utf8'), runBefore)
+  assert.equal(await fs.readFile(publishedReport, 'utf8'), 'Previous release.\n')
+  assert.equal(await fs.readFile(manifest, 'utf8'), manifestBefore)
+  assert.equal(await fs.readFile(path.join(output, 'user-notes.txt'), 'utf8'), 'Unmanaged file.\n')
+
+  injectConflict = undefined
+  const recovered = await fx.close()
+  assert.equal(recovered.ok, true)
+  assertDone((await fx.journal()).nodes.integration, fx)
+  assert.equal(await fs.readFile(publishedReport, 'utf8'), 'Replacement release.\n')
+})
 
 // ══ 3. the autoresearchLinear facet service: same implementation as tools ═══
-{
+test('Linear facet operations share context CAS, comment dedupe, state updates and evidence with tools', async (t) => {
   const projectId = 'service-facet'
   const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-close-facet-'))
-  tempRoots.push(baseDir)
+  t.after(() => fs.rm(baseDir, { recursive: true, force: true }))
   await fs.mkdir(path.join(baseDir, '.research-agent'), { recursive: true })
   const initialContext = makeLiveContext()
   const remote = {
     issue: {
       id: 'ISS-1', identifier: 'ISS-1', title: 'Alpha', description: core.renderContextBlock(initialContext), url: 'https://linear.invalid/ISS-1',
       state: { id: 'state-todo', name: 'Todo', type: 'unstarted' },
+      project: { id: 'LP-1' },
       team: { id: 'team-1', name: 'Research', key: 'RES' },
       labels: [], comments: [], archivedAt: null, trashed: false,
     },
@@ -606,9 +698,13 @@ function makeFakeLinearService({ casFailures = 0, onCasFail = null, fail = {} } 
   // readNodeContext: same shape/result as the tool (shared implementation).
   const serviceRead = await callService('readNodeContext', { projectId, nodeId: 'alpha', issueId: 'ISS-1' })
   assert.equal(serviceRead.ok, true)
+  assert.equal(serviceRead.issue.id, 'ISS-1')
+  assert.equal(serviceRead.issue.projectId, 'LP-1')
+  assert.equal(serviceRead.issue.stateType, 'unstarted')
   assert.equal(serviceRead.freshness.contextDigest, core.contextBlockDigest(initialContext))
   const toolRead = await callTool('linear_get_node_context', { issueId: 'ISS-1', projectId, nodeId: 'alpha', baseDir })
   assert.equal(toolRead.ok, true)
+  assert.deepEqual(toolRead.issue, serviceRead.issue)
   assert.equal(toolRead.freshness.contextDigest, serviceRead.freshness.contextDigest, 'the facet and the tool read the same block digest')
 
   // updateNodeContext: the facet's CAS failure shape is the tool's own.
@@ -659,7 +755,4 @@ function makeFakeLinearService({ casFailures = 0, onCasFail = null, fail = {} } 
   assert.equal(core.isAutoresearchComment('autoresearch-close:' + 'a'.repeat(64)), true)
   assert.equal(core.isAutoresearchComment('Marker: autoresearch-close:' + 'a'.repeat(64)), true)
   assert.equal(core.isAutoresearchComment('why does the tool print `Marker: autoresearch-close:x`?'), false)
-}
-
-for (const tempRoot of tempRoots) await fs.rm(tempRoot, { recursive: true, force: true })
-console.log('close-node tests passed')
+})

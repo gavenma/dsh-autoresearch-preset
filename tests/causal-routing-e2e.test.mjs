@@ -50,7 +50,7 @@ await fs.writeFile(path.join(upstreamRun, 'node-output.json'), upstreamOutputTex
 await fs.writeFile(path.join(consumerRun, 'node-contract.json'), JSON.stringify({ kind: 'node-contract', projectId, nodeId: 'intro', planRevision: 1, artifactFormat: 'md', contractDigest: introContract.digest, contract: introContract }, null, 2) + '\n')
 await fs.writeFile(path.join(consumerRun, 'run.json'), JSON.stringify({ currentPass: 0, config: { backtracking: { mode: 'observe' } } }) + '\n')
 
-const state = createLibraries.projectstate.emptyState(plan)
+const state = createLibraries.projectstate.emptyState(plan, 'local')
 Object.assign(state.nodes.lit, { status: 'done', issueId: 'lit-issue', identifier: 'LIT', url: 'https://example.invalid/lit', linearState: 'Done', runDir: path.relative(baseDir, upstreamRun), runStatus: 'complete', currentStep: 'complete', currentPass: 0, hasFinal: true, finalCommentId: 'lit-comment', receipts: [] })
 Object.assign(state.nodes.intro, { status: 'done', issueId: 'intro-issue', identifier: 'INTRO', url: 'https://example.invalid/intro', linearState: 'Done', runDir: path.relative(baseDir, consumerRun), runStatus: 'complete', currentStep: 'complete', currentPass: 0, hasFinal: true, finalCommentId: 'intro-comment', receipts: [] })
 Object.assign(state.nodes.integration, { status: 'done', issueId: 'integration-issue', identifier: 'INT', url: 'https://example.invalid/integration', linearState: 'Done', runDir: '', runStatus: 'complete', currentStep: 'complete', currentPass: 0, hasFinal: true, finalCommentId: 'integration-comment', receipts: [] })

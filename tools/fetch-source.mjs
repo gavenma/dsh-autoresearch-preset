@@ -463,15 +463,15 @@ export async function fetchDirect(url, config, options = {}) {
   }
 }
 
-const FALLBACK_CODES = new Set(['WEB_UNSUPPORTED_CONTENT_TYPE', 'WEB_PROVIDER_UNAVAILABLE', 'WEB_PROVIDER_AMBIGUOUS'])
+const FALLBACK_CODES = new Set(['WEB_UNSUPPORTED_CONTENT_TYPE', 'WEB_PROVIDER_UNAVAILABLE'])
 
 function fallbackReason(error) {
-  const code = error && typeof error.code === 'string' ? error.code : ''
-  const message = error instanceof Error ? error.message : String(error)
-  if (FALLBACK_CODES.has(code)) return code
-  // A URL that plainly targets a PDF is worth a direct attempt even when the
-  // standard provider fails for a transport reason instead of a kind reason.
-  return message
+  // Preserve a structured host error code whenever the seam supplies one; only
+  // unstructured transport errors fall back to their message. The fallback
+  // DECISION below still uses FALLBACK_CODES, so an unrelated code such as
+  // WEB_PROVIDER_AMBIGUOUS is reported rather than treated as a kind failure.
+  if (error && typeof error.code === 'string' && error.code) return error.code
+  return error instanceof Error ? error.message : String(error)
 }
 
 /**
@@ -502,7 +502,9 @@ export async function fetchSourceDocument(params = {}) {
     } catch (error) {
       const reason = fallbackReason(error)
       // Only a kind/availability failure justifies the direct path; a plain
-      // network failure is reported as-is unless the URL is visibly a PDF.
+      // network failure — including a host selection failure such as
+      // WEB_PROVIDER_AMBIGUOUS — is reported as-is unless the URL is visibly a
+      // PDF, where the direct extractor is the only reader that can serve it.
       if (!looksPdf && !FALLBACK_CODES.has(reason)) throw error
       const direct = await fetchDirect(target.href, params.config, params)
       return { ...direct, fallbackReason: reason }

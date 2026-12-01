@@ -1816,6 +1816,7 @@ export function validatePlan(plan, opts = {}) {
 // fields (kind included) and are computed before the digest field is added.
 
 const RECORD_FIELD_CHECKS = {
+  completionAuthority: (value) => value === 'linear' || value === 'local',
   string: (value) => typeof value === 'string',
   nonEmptyString: isNonEmptyString,
   int: (value) => Number.isInteger(value),
@@ -1829,6 +1830,11 @@ const RECORD_FIELD_CHECKS = {
   nullableString: (value) => value === null || typeof value === 'string',
   nullableInt: (value) => value === null || Number.isInteger(value),
   nullablePositiveInt: (value) => value === null || positiveInt(value),
+  texBuildList: (value) => Array.isArray(value) && value.every(validTexBuildRecord)
+    && new Set(value.map((entry) => entry.sourcePath)).size === value.length,
+  sha256: (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
+  relativeFile: isSafeRelFilePath,
+  texBuildInputs: (value) => Array.isArray(value) && value.length > 0,
 }
 
 // Closed field specifications per record kind: [fieldName, typeToken, required].
@@ -1839,7 +1845,7 @@ const RECORD_FIELD_CHECKS = {
 // `map` specs validate every dynamic key's value; only explicitly marked
 // polymorphic values retain open metadata because their producers are extensible.
 const NESTED_SPECS = {
-  projectStateProject: [['linearProjectId', 'string', false], ['url', 'string', false], ['createdAt', 'string', false]],
+  projectStateProject: [['completionAuthority', 'completionAuthority', true], ['linearProjectId', 'string', false], ['url', 'string', false], ['createdAt', 'string', false]],
   projectStateNode: [
     ['status', 'string', false], ['issueId', 'string', false], ['identifier', 'string', false], ['url', 'string', false],
     ['linearState', 'string', false], ['runDir', 'string', false], ['runStatus', 'string', false], ['currentStep', 'string', false],
@@ -1847,6 +1853,7 @@ const NESTED_SPECS = {
     ['receipts', 'stringArray', false], ['causalHolds', 'causalHolds', false], ['nodeRevision', 'positiveInt', false],
     ['leaseId', 'string', false], ['failureReason', 'string', false], ['contextDigest', 'nullableString', false], ['contextDigestAt', 'nullableString', false],
     ['linearProjection', 'nullableObject', false], ['projectionStatus', 'string', false], ['updatedAt', 'string', false],
+    ['completionId', 'nonEmptyString', false], ['completionManifestDigest', 'nonEmptyString', false], ['projectionContextDigest', 'nonEmptyString', false],
   ],
   causalHold: [['blockedBy', 'stringArray', true], ['reason', 'string', true], ['kind', 'string', false], ['nodeId', 'string', false], ['sourceEventDigest', 'nullableString', false]],
   linearProjection: [['projectId', 'string', true], ['nodeId', 'string', true], ['status', 'string', true], ['blockedBy', 'stringArray', true], ['reason', 'string', true], ['updatedAt', 'string', true], ['confirmedAt', 'string', false], ['mutationKey', 'string', false], ['receipt', 'nullableObject', false]],
@@ -1866,6 +1873,13 @@ const NESTED_SPECS = {
   waiverNote: [['id', 'nonEmptyString', true], ['waiver', 'object', true]],
   waiver: [['userDecision', 'nonEmptyString', true], ['rationale', 'nonEmptyString', true], ['scope', 'nonEmptyString', true], ['planRevision', 'positiveInt', true]],
   artifact: [['path', 'nonEmptyString', true], ['format', 'nonEmptyString', true], ['sha256', 'nonEmptyString', true]],
+  texBuildInput: [['path', 'relativeFile', true], ['sourcePath', 'relativeFile', true], ['hash', 'sha256', true], ['used', 'bool', true]],
+  texBuild: [
+    ['sourcePath', 'relativeFile', true], ['pdfPath', 'relativeFile', true], ['pdfHash', 'sha256', true],
+    ['flsPath', 'relativeFile', true], ['flsHash', 'sha256', true], ['recorderHash', 'sha256', true],
+    ['command', 'stringArray', true], ['sourceDateEpoch', 'nullablePositiveInt', true],
+    ['inputs', 'texBuildInputs', true], ['digest', 'sha256', true],
+  ],
   manifestEntry: [['path', 'nonEmptyString', true], ['sourcePath', 'nonEmptyString', true], ['sourceRule', 'nonEmptyString', true], ['requiredBy', 'stringArray', true], ['hash', 'nonEmptyString', true], ['label', 'string', false], ['note', 'string', false]],
   preservedEntry: [['path', 'nonEmptyString', true], ['hash', 'nonEmptyString', true]],
   feedbackClosure: [['resolvedAt', 'nonEmptyString', true], ['affectedNodeIds', 'stringArray', true], ['receiptHashes', 'stringArray', true], ['integrationInputDigest', 'nonEmptyString', true], ['publishManifestDigest', 'nonEmptyString', true], ['judgeQuorumBypass', 'nonEmptyString', true]],
@@ -1906,6 +1920,24 @@ function validateNestedSpec(value, spec, path, errors) {
   }
   for (const key of Object.keys(value)) if (!known.has(key)) errors.push(path + ' carries unknown field: ' + key + '.')
 }
+export function validTexBuildRecord(record) {
+  const errors = []
+  validateNestedSpec(record, NESTED_SPECS.texBuild, 'tex-build', errors)
+  if (errors.length > 0) return false
+  const { digest, sourcePath, pdfPath, flsPath, command, inputs } = record
+  if (!/\.tex$/i.test(sourcePath) || pdfPath !== sourcePath.replace(/\.tex$/i, '.pdf') || flsPath !== sourcePath.replace(/\.tex$/i, '.fls') || command.length === 0) return false
+  validateNestedList(inputs, 'texBuildInput', 'tex-build.inputs', errors)
+  if (errors.length > 0 || !inputs.some((input) => input.path === sourcePath && input.used)) return false
+  if (inputs.some((input, index) => index > 0 && inputs[index - 1].path >= input.path)) return false
+  return digest === recordDigest(record)
+}
+
+export function texBuildRecord(body) {
+  const record = { ...body, digest: recordDigest(body) }
+  if (!validTexBuildRecord(record)) throw new Error('Invalid TeX build lineage record')
+  return record
+}
+
 function validateNestedList(value, specName, path, errors) {
   if (!Array.isArray(value)) { errors.push(path + ' has the wrong type for array.'); return }
   value.forEach((entry, index) => validateNestedSpec(entry, NESTED_SPECS[specName], path + '[' + index + ']', errors))
@@ -1965,14 +1997,13 @@ const RECORD_DEFINITIONS = {
     ['digest', 'nonEmptyString', false],
   ],
   'role-task': [
-    // Optional by design: this field was added after role-task records were already
-    // persisted as task.json, and a required field would invalidate every one.
     ['expectedPayload', 'nullableString', false],
+    ['judgeMapHash', 'nullableString', false],
     ['runDigest', 'nonEmptyString', true],
-    ['projectId', 'nonEmptyString', true],
-    ['planDigest', 'nonEmptyString', true],
-    ['nodeId', 'nonEmptyString', true],
-    ['contractDigest', 'nonEmptyString', true],
+    ['projectId', 'nullableString', true],
+    ['planDigest', 'nullableString', true],
+    ['nodeId', 'nullableString', true],
+    ['contractDigest', 'nullableString', true],
     ['contextDigest', 'nonEmptyString', true],
     ['logicalGroupId', 'nonEmptyString', true],
     ['role', 'nonEmptyString', true],
@@ -1995,9 +2026,9 @@ const RECORD_DEFINITIONS = {
   ],
   'role-attempt': [
     ['runDigest', 'nonEmptyString', true],
-    ['projectId', 'nonEmptyString', true],
-    ['nodeId', 'nonEmptyString', true],
-    ['contractDigest', 'nonEmptyString', true],
+    ['projectId', 'nullableString', true],
+    ['nodeId', 'nullableString', true],
+    ['contractDigest', 'nullableString', true],
     ['logicalGroupId', 'nonEmptyString', true],
     ['role', 'nonEmptyString', true],
     ['pass', 'nonNegativeInt', true],
@@ -2042,9 +2073,9 @@ const RECORD_DEFINITIONS = {
   ],
   'role-result': [
     ['runDigest', 'nonEmptyString', true],
-    ['projectId', 'nonEmptyString', true],
-    ['nodeId', 'nonEmptyString', true],
-    ['contractDigest', 'nonEmptyString', true],
+    ['projectId', 'nullableString', true],
+    ['nodeId', 'nullableString', true],
+    ['contractDigest', 'nullableString', true],
     ['logicalGroupId', 'nonEmptyString', true],
     ['role', 'nonEmptyString', true],
     ['pass', 'nonNegativeInt', true],
@@ -2080,6 +2111,7 @@ const RECORD_DEFINITIONS = {
     ['originalToAnonymized', 'object', true],
     ['createdAt', 'nonEmptyString', true],
     ['digest', 'nonEmptyString', false],
+    ['packetHash', 'nonEmptyString', false],
   ],
   'acceptance-receipt': [
     ['projectId', 'nonEmptyString', true],
@@ -2089,9 +2121,9 @@ const RECORD_DEFINITIONS = {
     ['nodeRevision', 'positiveInt', true],
     ['outputHash', 'nonEmptyString', true],
     ['artifact', 'object', true],
-    ['finalBuild', 'nullableObject', true],
+    ['finalBuilds', 'texBuildList', true],
     // The acceptance tool's OWN strict build of the accepted source, kept
-    // separate from finalBuild on purpose: finalBuild binds the bytes the
+    // separate from finalBuilds: those records bind the bytes the
     // coordinator actually accepted in the run directory, while this record
     // describes the scratch verification build (it never overwrites those
     // artifacts). Fields are present only for what the build produced.
@@ -2332,6 +2364,26 @@ export function payloadIsComplete(output, expectedPayload) {
   return text.includes(expectedPayload)
 }
 
+// Text artifact envelopes are validated where the attempt becomes complete.
+export function rolePayloadError(role, output) {
+  const jsonObject = (text) => {
+    try { return isPlainObject(JSON.parse(text)) } catch { return false }
+  }
+  if (role === 'research_planner') {
+    const blocks = [...output.matchAll(/^```json[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm)]
+    if (blocks.length !== 1 || !jsonObject(blocks[0][1])) return 'Planner output requires one complete fenced JSON plan object.'
+  }
+  if (role === 'research_integration_editor') {
+    const pattern = /^## (final\.tex|integration-coverage\.json|integration-notes\.json)[ \t]*\r?\n\s*```(tex|json)[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/gm
+    const matches = [...output.matchAll(pattern)]
+    const expected = ['final.tex', 'integration-coverage.json', 'integration-notes.json']
+    if (matches.length !== expected.length || matches.some((match, index) => match[1] !== expected[index] || (index === 0 ? match[2] !== 'tex' || !match[3].trim() : match[2] !== 'json' || !jsonObject(match[3])))) {
+      return 'Integration editor output requires a nonempty fenced TeX document and two complete fenced JSON objects under the declared file headings.'
+    }
+  }
+  return null
+}
+
 // Where an attempt's output is persisted. A bound run writes under its own run
 // directory; an unbound run has no run directory, so it writes at the mirror path
 // under the artifact root, keyed by the same logical group id. One function owns
@@ -2533,8 +2585,6 @@ export const TOOL_SCHEMA_OPEN_PATH_ALLOWLIST = Object.freeze({
   'linear_sync_enqueue.payload': 'Coordinator-to-Linear payload shape is selected by operation.',
   'linear_plan_relations.plan': 'Relation planning accepts canonical and diagnostic plan inputs from the coordinator.',
   'linear_sync_plan_relations.plan': 'Relation synchronization accepts the coordinator plan payload after runtime validation.',
-  'autoresearch_parse_ranking.blindPacket.anonymizedToOriginal': 'Label maps have dynamic anonymized-label keys bound by the blind-packet digest.',
-  'autoresearch_parse_ranking.blindPacket.originalToAnonymized': 'Label maps have dynamic original-candidate keys bound by the blind-packet digest.',
   'autoresearch_anonymize_candidates.candidatePaths': 'Candidate-id keyed path overrides: the key set is plan-derived, not schema-derivable, and the core validates every value is a string before use.',
   'autoresearch_project_status.cursor': 'Node-id keyed arrays of Linear comment ids: the node set is plan-derived and the core validates each value is an array of non-empty strings.',
   'autoresearch_record_acceptance.commandChecks[].envFacts': 'Environment facts captured per command check from the observed child process; names and values are runtime data and are validated on intake.',
@@ -2550,7 +2600,7 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["issueTitle", "string", false, "Issue/brief title for the run metadata"],
       ["issueMarkdown", "string", false, "Markdown snapshot of the issue/brief body"],
       ["commentsMarkdown", "string", false, "Markdown snapshot of relevant comments"],
-      ["sourceType", "string", false, "linear or local. Defaults to local in DSH."],
+      ["sourceType", "string", false, "Project runs use the pinned completion authority. Unbound runs default to local."],
       ["sourcePath", "string", false, "Optional local markdown brief path relative to the workspace root"],
       ["sourceUrl", "string", false, "Optional original source URL for provenance"],
       ["runId", "string", false, "Optional run id. Defaults to a UTC timestamp plus issue id."],
@@ -2576,12 +2626,17 @@ export const TOOL_PARAMETER_DEFINITIONS = {
   },
   autoresearch_parse_ranking: {
     params: [
-      ["text", "string", false, "Judge response text containing a RANKING: line."],
-      ["allowedLabels", "stringArray", true, "Expected labels (anonymized or original). Required: extraction is by label index, so an empty set cannot yield a ranking - it would return a silent empty success."],
-      ["blindPacket", "blindPacket", false, "The blind-packet map record (judge_NN_map.json) this ranking was built from; its digest is validated before its label maps are trusted."],
-      ["pass", "integer", false, "Optional zero-based pass the ranking belongs to (recorded for cross-pass reuse detection)."],
-      ["judge", "integer", false, "Optional zero-based judge index the ranking belongs to (recorded for cross-judge reuse detection)."],
-      ["contextDigest", "string", false, "Optional judge contextDigest the packet was built from (recorded provenance)."],
+      ["runDir", "string", true, "Run directory containing the promoted judge transcript."],
+      ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
+      ["outputRef", "outputRef", true, "Recorded outputRef of the promoted judge attempt."],
+      ["judgePacketPath", "string", true, "Blind packet path from the original dispatch."],
+      ["judgePacketHash", "string", true, "Blind packet hash from the original dispatch."],
+      ["judgeMapHash", "string", true, "Blind map digest from the original dispatch."],
+      ["pass", "integer", true, "Zero-based pass from the original dispatch."],
+      ["judge", "integer", true, "Zero-based judge index from the original dispatch."],
+      ["judgeCount", "integer", true, "Judge count from the original dispatch."],
+      ["runDigest", "string", true, "Run digest from the original dispatch."],
+      ["contextDigest", "string", true, "Shared context digest from the original dispatch."],
     ],
   },
   autoresearch_parse_attribution: {
@@ -2655,6 +2710,7 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["candidateIds", "stringArray", false, "Candidate ids matching the packetRef."],
       ["judgePacketPath", "string", false, "Flat dispatch: blind packet path (pass_NN/judge_NN_candidates.md). Required for judge role tasks."],
       ["judgePacketHash", "string", false, "Flat dispatch: SHA-256 of the blind packet file. Required for judge role tasks."],
+      ["judgeMapHash", "string", false, "Flat dispatch: SHA-256 of the blind map record. Required for judge role tasks."],
       ["pass", "integer", false, "Flat dispatch: zero-based loop pass number — the exact integer the loop used; no offset. Required for judge role tasks."],
       ["judge", "integer", false, "Flat dispatch: zero-based judge index (0..judgeCount-1). Required for judge role tasks."],
       ["judgeCount", "integer", false, "Flat dispatch: number of blind judges for this pass. Required for judge role tasks."],
@@ -2670,7 +2726,8 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
       ["runDir", "string", false, "Run directory path (for config and durable attempt output)."],
       ["step", "string", false, "Stable logical pipeline step name, e.g. pass_01_critic."],
-      ["logicalGroupKey", "logicalGroupKey", false, "Canonical stable identity for exactly-once re-entry. Do not include rephrased task prose."],
+      ["logicalGroupKey", "logicalGroupKey", false, "Optional stable step identity. Effective task content is hash-bound by the runner; replay the same task text for re-entry."],
+      ["expectedPayload", "string", false, "Extra required text marker or language fence (e.g. ```json). Role-required payloads are always checked."],
       ["outputMode", "string", false, "Text by default; schema is only for compact machine control output."],
       ["outputSchema", "coordinatorObject", false, "Object-rooted supported schema required when outputMode is schema."],
       ["maxAttempts", "number", false, "Total child attempts, bounded by the profile ceiling."],
@@ -2680,6 +2737,7 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["candidateIds", "stringArray", false, "Candidate ids matching the packetRef."],
       ["judgePacketPath", "string", false, "Flat dispatch: blind packet path (pass_NN/judge_NN_candidates.md). Required for judge role tasks."],
       ["judgePacketHash", "string", false, "Flat dispatch: SHA-256 of the blind packet file. Required for judge role tasks."],
+      ["judgeMapHash", "string", false, "Flat dispatch: SHA-256 of the blind map record. Required for judge role tasks."],
       ["pass", "integer", false, "Flat dispatch: zero-based loop pass number — the exact integer the loop used; no offset. Required for judge role tasks."],
       ["judge", "integer", false, "Flat dispatch: zero-based judge index (0..judgeCount-1). Required for judge role tasks."],
       ["judgeCount", "integer", false, "Flat dispatch: number of blind judges for this pass. Required for judge role tasks."],
@@ -2706,7 +2764,6 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["releaseLock", "boolean", false, "Release the issue lock (default true)."],
       ["finalCommentPosted", "boolean", false, "Mark the final comment as posted."],
       ["notes", "string", false, "Optional closing notes recorded in resume.md."],
-      ["contextDigest", "string", false, "SHA-256 digest of the Linear issue's Current Node Context block, freshly read through linear_get_node_context. Required to finalize a Linear-bound project run (plan §7.4)."],
       ["integrationInputDigest", "string", false, "Optional 64-hex current integration input digest (from autoresearch_integration_preflight). For the integration node publish it is recorded as the last-known-good input digest (plan §8.4)."],
     ],
   },
@@ -2755,11 +2812,11 @@ export const TOOL_PARAMETER_DEFINITIONS = {
     params: [
       ["projectId", "string", true, "AutoResearch project id."],
       ["nodeId", "string", true, "Focused node id."],
-      ["transition", "string", true, "claim, complete, hold, or retry."],
+      ["transition", "string", true, "claim, hold, retry, or fail. Close an accepted run with autoresearch_close_node."],
       ["causalHolds", "causalHoldArray", false, ""],
       ["leaseId", "string", false, "Claim lease identifier."],
       ["runDir", "string", false, "Focused run directory."],
-      ["contextDigest", "string", false, "SHA-256 digest of the Linear issue's Current Node Context block, freshly read through linear_get_node_context. Required for claim/complete/retry on Linear-bound projects (plan §7.4)."],
+      ["contextDigest", "string", false, "SHA-256 digest of the Linear issue's Current Node Context block, freshly read through linear_get_node_context. Required for claim/retry on Linear-bound projects (plan §7.4)."],
       ["baseDir", "string", false, "Workspace root."],
     ],
   },
@@ -2840,7 +2897,6 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["projectId", "string", false, "Approved plan project id."],
       ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
       ["currentState", "string", false, "Current integration phase (default waiting_for_nodes)."],
-      ["nodeStates", "integrationNodeStateArray", false, "[{nodeId, contractDigest, outputHash, acceptanceHash}] for every non-integration node."],
       ["findings", "preflightFindingArray", false, "Preflight findings: {nodeId?, kind?, severity?, description}."],
     ],
   },
@@ -2927,7 +2983,7 @@ export const TOOL_PARAMETER_DEFINITIONS = {
     params: [
       ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
       ["runDir", "string", false, "Integration run directory containing the compiled PDF (or the TeX to build)."],
-      ["mainFile", "string", false, "TeX main file name without extension (default final)."],
+      ["mainFile", "string", false, "Exact run-relative TeX master, with optional .tex extension (default final)."],
       ["dpi", "number", false, "Render DPI (default 150; clamped to 72–600)."],
       ["pageBudget", "number", false, "Optional page limit for a mechanical page-count check."],
     ],
@@ -3160,25 +3216,17 @@ export const TOOL_PARAMETER_DEFINITIONS = {
       ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
     ],
   },
-  // One close-out operation replacing the six-step Linear choreography (issue
-  // §7): context update with CAS retry, idempotent close comment, issue Done,
-  // project-republished evidence event, then the journal's `complete`
-  // transition. Non-Linear projects journal only and report linear:
-  // 'not-bound'. Every step is idempotent by construction so a partial close
-  // converges when re-called.
   autoresearch_close_node: {
     params: [
-      ["projectId", "string", true, "AutoResearch project id: the project whose journal records the node."],
+      ["projectId", "string", true, "AutoResearch project id."],
       ["nodeId", "string", true, "Focused node id to close."],
-      ["baseDir", "string", false, "Workspace root. Defaults to the calling session workspace."],
-      ["runDir", "string", false, "Focused run directory. Defaults to the journal entry's runDir. Contract-bound runs must carry a CURRENT acceptance receipt; receipts are derived exactly as finalize derives them."],
-      ["contextDigest", "string", false, "Optional freshness cross-check: the SHA-256 digest of the node's Current Node Context block from a fresh linear_get_node_context. close_node still reads the live block to merge doneContext; a stale value is reported and the fresh digest is used (no stale digest is ever written against)."],
-      ["doneContext", "nodeContext", true, "The done-state Current Node Context update. Merged over the freshly read live block (partial updates are allowed), nodeId forced from nodeId, status forced to done, then normalized and rendered by the core — never a free-text description."],
-      ["evidence", "evidenceEvent", true, "The project-republished evidence event projected to the issue after it moves to Done: type, summary, optional evidence refs and ISO at. at defaults to the acceptance receipt issuedAt so the marker is stable across retries; the result names the source it used."],
-      ["commentBody", "string", false, "Optional close-comment body text. The receipt-digest idempotency marker is always appended as a line-start `Marker:` line, so a retried close converges on the comment it already posted."],
-      ["stateName", "string", false, "Linear state name to move the issue to. Defaults to Done; resolved from workspace metadata only when stateId is omitted."],
-      ["stateId", "string", false, "Team-scoped Linear state id; takes precedence over stateName."],
-      ["idempotencyMarker", "string", false, "Optional caller-supplied close-comment marker. Defaults to the receipt-digest marker; re-calling with the same value converges on the same comment."],
+      ["baseDir", "string", false, "Workspace root. Defaults to the calling workspace."],
+      ["runDir", "string", false, "Defaults to the exact active run recorded in the journal."],
+      ["contextDigest", "string", false, "Required for Linear projects. Fresh digest from linear_get_node_context, after incorporating new human input."],
+      ["doneContext", "nodeContext", false, "Optional context fields to update against that exact live digest. The tool owns nodeId, status and watermark."],
+      ["commentBody", "string", false, "Optional close comment. The tool appends its stable completion marker."],
+      ["stateName", "string", false, "Completed Linear state name. Defaults to Done."],
+      ["stateId", "string", false, "Optional completed Linear state id in the issue's team."],
     ],
   },
   linear_build_probe: {
@@ -3967,7 +4015,15 @@ export function parseContextBlock(text) {
   let evidenceRefs = []
   if (fields['evidence-refs']) {
     try {
-      const parsedRefs = JSON.parse(fields['evidence-refs'])
+      const refsText = fields['evidence-refs']
+      let parsedRefs
+      try {
+        parsedRefs = JSON.parse(refsText)
+      } catch {
+        // Linear serializes literal Markdown brackets as escaped punctuation.
+        // The parsed evidence still has to reproduce the signed block digest.
+        parsedRefs = JSON.parse(refsText.replace(/\\([\[\]])/g, '$1'))
+      }
       if (!Array.isArray(parsedRefs)) throw new Error('not an array')
       evidenceRefs = parsedRefs
     } catch {
@@ -4649,6 +4705,7 @@ export function buildBlindPackets(opts) {
     const mapPath = passDir + '/' + judgeDir + '_map.json'
     const map = {
       kind: 'blind-packet',
+      packetHash,
       pass,
       judge,
       judgeCount,
@@ -4676,6 +4733,7 @@ export function buildBlindPackets(opts) {
       dispatch: {
         judgePacketPath: packetPath,
         judgePacketHash: packetHash,
+        judgeMapHash: mapHash,
         pass,
         judge,
         judgeCount,
@@ -4840,7 +4898,7 @@ export function validateJudgeDispatch(dispatch, opts = {}) {
   if (!isPlainObject(dispatch)) {
     return {
       ok: false,
-      errors: ['dispatch must be a flat typed object: judgePacketPath, judgePacketHash, pass, judge, judgeCount, runDigest, contextDigest.'],
+      errors: ['dispatch must be a flat typed object: judgePacketPath, judgePacketHash, judgeMapHash, pass, judge, judgeCount, runDigest, contextDigest.'],
       dispatch: null,
     }
   }
@@ -4859,6 +4917,9 @@ export function validateJudgeDispatch(dispatch, opts = {}) {
   }
   if (!isNonEmptyString(dispatch.judgePacketHash)) {
     errors.push('judgePacketHash must be a non-empty string (got ' + JSON.stringify(dispatch.judgePacketHash) + ').')
+  }
+  if (!isContextDigest(dispatch.judgeMapHash)) {
+    errors.push('judgeMapHash must be a 64-hex SHA-256 digest of the map record.')
   }
   if (!isNonEmptyString(dispatch.runDigest)) {
     errors.push('runDigest must be a non-empty string (got ' + JSON.stringify(dispatch.runDigest) + ').')
@@ -5117,13 +5178,11 @@ export function acceptanceReceipt(params) {
       format: params.contract.artifactFormat,
       sha256: params.outputHash ?? '',
     },
-    // Plan WS4 (v8): the verified final build for TeX nodes (accepted
-    // master + recorder + accepted PDF), or null when absent. Publish-time
-    // rebuildable: true re-verifies every recorded hash.
-    finalBuild: isPlainObject(params.finalBuild) ? params.finalBuild : null,
+    // Each published master has its own materialized invocation and inputs.
+    finalBuilds: params.finalBuilds ?? [],
     // The acceptance tool's own strict build of the accepted source in the
     // owned scratch directory: { exitCode, logHash, flsHash, pdfHash,
-    // sourceDateEpoch? }. It is recorded SEPARATELY from finalBuild and never
+    // sourceDateEpoch? }. It is recorded separately from finalBuilds and never
     // overwrites the run-directory artifacts, so the two hashes describe two
     // different artifacts (issue §6).
     verificationBuild: isPlainObject(params.verificationBuild) ? params.verificationBuild : null,
@@ -6045,21 +6104,6 @@ export function feedbackIntakeEvidenceEvent({ projectId, integrationNodeId, feed
     evidence: [String(feedback.digest ?? '')].filter(Boolean),
     at: feedback.receivedAt,
   })
-}
-
-// ── Linear state pointer (plan §7.1) ───────────────────────────────────────
-// While Linear storage is healthy the Linear issue is the authority; when it
-// is unreachable this returns only a non-narrative state pointer (status
-// names, never a copy of the Current Node Context block) so the run can be
-// described as degraded-pending-confirmation.
-export function linearStateFallback(run, opts = {}) {
-  const linear = isPlainObject(run?.linear) ? run.linear : {}
-  if (isNonEmptyString(linear.state)) return { state: linear.state, source: 'run.json.linear.state' }
-  const nodeReceipt = isNonEmptyString(opts.nodeStateReceipt) ? opts.nodeStateReceipt : ''
-  if (nodeReceipt) return { state: nodeReceipt, source: 'node-state-receipt' }
-  const frozen = isNonEmptyString(run?.config?.finalState) ? run.config.finalState : ''
-  if (frozen) return { state: frozen, source: 'frozen-run-finalState' }
-  return { state: '', source: 'linear-state-unknown' }
 }
 
 // ── final TeX verification (plan §4.4) ─────────────────────────────────────

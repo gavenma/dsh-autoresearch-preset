@@ -102,6 +102,44 @@ const publicLookup = { lookup: async () => [{ address: '93.184.216.34', family: 
   assert.equal(result.via, 'direct-pdf', 'a .pdf URL is worth a direct attempt even on a transport failure')
 }
 
+// ── 5a. a host selection failure is REPORTED for a non-PDF URL ─────────────
+{
+  let directCalls = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => { directCalls += 1; throw new Error('must not connect directly') }
+  const web = {
+    async fetch() {
+      const error = new Error('multiple search providers and no selection')
+      error.code = 'WEB_PROVIDER_AMBIGUOUS'
+      throw error
+    },
+  }
+  await assert.rejects(
+    () => fetchSourceDocument({ url: 'https://example.com/page', web, ...publicLookup }),
+    (error) => error?.code === 'WEB_PROVIDER_AMBIGUOUS',
+    'provider selection stays host-owned: its failure must surface, not silently bypass host policy',
+  )
+  globalThis.fetch = realFetch
+  assert.equal(directCalls, 0)
+}
+
+// ── 5b. a visibly PDF URL keeps its direct extractor regardless of the code ─
+{
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(pdfBytes, { status: 200, headers: { 'content-type': 'application/pdf' } })
+  const web = {
+    async fetch() {
+      const error = new Error('multiple fetch providers and no selection')
+      error.code = 'WEB_PROVIDER_AMBIGUOUS'
+      throw error
+    },
+  }
+  const result = await fetchSourceDocument({ url: 'https://example.com/paper.pdf', web, ...publicLookup })
+  globalThis.fetch = realFetch
+  assert.equal(result.via, 'direct-pdf', 'the PDF pathname exception is independent of the error code')
+  assert.equal(result.fallbackReason, 'WEB_PROVIDER_AMBIGUOUS')
+}
+
 // ── 6. the public-address guard ────────────────────────────────────────────
 {
   // Public addresses pass.

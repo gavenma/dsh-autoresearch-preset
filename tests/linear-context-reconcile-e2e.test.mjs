@@ -121,7 +121,16 @@ const subprocess = {
 }
 
 const tools = new Map()
-linearBundle.default.apply({ get(name) { if (name === 'tools') return { register(definition) { tools.set(definition.name, definition) } }; if (name === 'fs') return fileService; if (name === 'subprocess') return subprocess; if (name === 'credentials') return { async resolve() { return { value: 'fake-token' } } }; return undefined } })
+let linearService
+linearBundle.default.apply({
+  get(name) {
+    if (name === 'tools') return { register(definition) { tools.set(definition.name, definition) } }
+    if (name === 'fs') return fileService
+    if (name === 'subprocess') return subprocess
+    if (name === 'credentials') return { async resolve() { return { value: 'fake-token' } } }
+  },
+  provide(name, value) { if (name === 'autoresearchLinear') linearService = value },
+})
 const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } } } }
 const invoke = (name, args) => tools.get(name).execute(args, exec)
 const descriptionOf = (id) => remote.issues[id].description
@@ -349,8 +358,12 @@ try {
     // outstanding forever. That is the read path's job — nothing else reconciles
     // it on read, and a lingering `pending` is what made a later CAS fail against
     // a digest that was never live.
+    const readOnly = await linearService.readNodeContext({
+      issueId: 'ISS-1', projectId, nodeId: 'alpha', baseDir, exec, reconcileRecoveryCache: false,
+    })
+    assert.equal(readOnly.freshness.contextDigest, core.contextBlockDigest(reduced.state))
     const pending = await invoke('linear_get_node_context', { issueId: 'ISS-1', projectId, nodeId: 'alpha', baseDir })
-    assert.equal(pending.recoveryCache?.status, 'confirmed', 'a pending entry whose digest matches the live block is confirmed by the read')
+    assert.equal(pending.recoveryCache?.status, 'confirmed', 'the read-only service call leaves the matching pending entry for the normal read to confirm')
     // Reconciliation still confirms the outbox intent from read-back without
     // re-mutating: the write already landed, so replay adds no description
     // mutation.
@@ -415,7 +428,7 @@ try {
     // replayed intent must carry the digest it was projected against.
     const outageDigest = core.contextBlockDigest(core.parseContextBlock(descriptionOf('ISS-1')).state)
     await assert.rejects(
-      invoke('linear_project_node', { projectId, nodeId: 'alpha', issueId: 'ISS-1', stateId: 'done', blockedLabelId: 'autoresearch-blocked', status: 'done', contextDigest: outageDigest, baseDir }),
+      invoke('linear_project_node', { projectId, nodeId: 'alpha', issueId: 'ISS-1', stateId: 'waiting', blockedLabelId: 'autoresearch-blocked', status: 'blocked', contextDigest: outageDigest, baseDir }),
       /simulated Linear outage/,
     )
     assert.equal(remote.descriptionMutations, mutationsBefore, 'no remote mutation during the outage')
@@ -425,7 +438,7 @@ try {
     assert.ok(entry, 'the outage enqueue is replayed on reconnection')
     const last = recovered.results.at(-1)
     assert.equal(last.status, 'confirmed')
-    assert.equal(remote.issues['ISS-1'].state.id, 'done', 'the lifecycle commit lands after recovery')
+    assert.equal(remote.issues['ISS-1'].state.id, 'waiting', 'the non-completion projection lands after recovery')
     assert.equal(core.parseContextBlock(descriptionOf('ISS-1')).ok, true, 'the replay confirmed the block on read-back')
   }
 
@@ -436,7 +449,7 @@ try {
     assert.match(bare.repairHint, /linear_update_node_context/)
     assert.ok(!bare.freshness.drift.some((line) => /node contract/.test(line)), 'no contract drift on a bare issue')
     await assert.rejects(
-      invoke('linear_project_node', { projectId, nodeId: 'bare', issueId: 'ISS-2', stateId: 'done', blockedLabelId: 'autoresearch-blocked', status: 'done', baseDir }),
+      invoke('linear_project_node', { projectId, nodeId: 'bare', issueId: 'ISS-2', stateId: 'started', blockedLabelId: 'autoresearch-blocked', status: 'in_progress', baseDir }),
       /LINEAR_CONTEXT_MISSING/,
     )
   }

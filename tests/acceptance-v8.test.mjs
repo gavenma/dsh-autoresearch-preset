@@ -23,7 +23,6 @@ const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-ma
 const core = await import(pathToFileURL(path.join(root, manifest.entries.core)).href)
 const { default: orchestrator, createLibraries: lib } = await import(pathToFileURL(path.join(root, manifest.entries.orchestrator)).href)
 assert.equal(typeof lib.helpers.exposedSourceUsability, 'function')
-assert.equal(typeof lib.helpers.captureFinalBuild, 'function')
 
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex')
 const NOW = '2026-01-01T00:00:00.000Z'
@@ -98,6 +97,7 @@ orchestrator.apply({
 const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } } } }
 const initRun = registered.get('autoresearch_init_run')
 const recordAcceptance = registered.get('autoresearch_record_acceptance')
+const renderPreview = registered.get('autoresearch_render_preview')
 
 async function write(base, rel, content) {
   const abs = path.join(base, rel)
@@ -116,7 +116,7 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   }
   const state = {
     kind: 'project-state', projectId, marker: 'autoresearch-project:' + projectId, createdAt: NOW, updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
     integrationRevision: 1, nodes: {}, commentCursors: {}, lastError: '',
   }
   for (const node of plan.nodes) {
@@ -125,6 +125,11 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   await write(projectDir, 'state.json', JSON.stringify(state, null, 2) + '\n')
   const inits = {}
   for (const [nodeId, issueId] of Object.entries(issueIds)) {
+    // The fixture exercises acceptance diagnostics, not prerequisite completion.
+    const dependencies = nodeId === plan.integrationId ? plan.nodes.filter((node) => node.id !== nodeId).map((node) => node.id) : plan.nodes.find((node) => node.id === nodeId).dependsOn
+    const claimState = structuredClone(state)
+    for (const id of dependencies) claimState.nodes[id].status = 'done'
+    await write(projectDir, 'state.json', JSON.stringify(claimState, null, 2) + '\n')
     inits[nodeId] = await initRun.execute({ projectId, nodeId, issueId, issueTitle: nodeId + ' issue', sourceType: 'local' }, exec)
     assert.equal(inits[nodeId].unbound, false, nodeId + ' run must bind')
   }
@@ -175,7 +180,7 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   assert.equal(receipt.artifact.format, 'markdown')
   assert.equal(receipt.artifact.sha256, sha256('# Report\n\nAccepted custom artifact.\n'))
   assert.equal(receipt.outputHash, receipt.artifact.sha256, 'outputHash stays the compatibility alias')
-  assert.equal(receipt.finalBuild, null, 'markdown runs carry no finalBuild record')
+  assert.deepEqual(receipt.finalBuilds, [], 'markdown runs carry no TeX build records')
   // Canonical cut: there is no hidden format default. A contract without an
   // explicit artifactPath fails validation with a field-specific error, and
   // init_run refuses to contract-bind against such a plan.
@@ -391,6 +396,7 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   await write(intRunAbs, 'output.tex', cert)
   await write(intRunAbs, 'final.tex', master)
   await write(intRunAbs, 'sec.tex', sec)
+  await renderPreview.execute({ runDir: inits.integration.runDir, mainFile: 'final.tex' }, exec)
   let error = null
   let result = null
   try {
@@ -400,9 +406,9 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   assert.equal(result.ok, true)
 }
 
-// ── 6. PDF-only exposure skips the source-usability precondition ───────────
+// ── 6. Each PDF-only exposure needs its own exact build lineage ────────
 {
-  const master = '\\documentclass{article}\n\\begin{document}\n\\input{ghost}\n\\end{document}\n'
+  const master = '\\documentclass{article}\n\\begin{document}\nPublication body.\n\\end{document}\n'
   const cert = '\\documentclass{article}\n\\begin{document}\nCertificate.\n\\end{document}\n'
   const finalPdf = Buffer.from('%PDF-1.7 final\n')
   const plan = canonicalPlan({
@@ -410,7 +416,7 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
     projectName: 'PDFONLY',
     projectContract: {
       goal: 'PDF-only fixture.',
-      deliverables: ['final.pdf'],
+      deliverables: ['final.pdf', 'appendix.pdf'],
       acceptance: [criterion('PROJECT-01', 'Complete.')],
       test: '',
       wordBudget: null,
@@ -433,26 +439,22 @@ async function makeBoundProject({ projectId, plan, issueIds, validate = true }) 
   await write(intRunAbs, 'output.tex', cert)
   await write(intRunAbs, 'final.tex', master)
   await write(intRunAbs, 'final.pdf', finalPdf)
-  let error = null
-  let result = null
-  try {
-    result = await recordAcceptance.execute({ runDir: inits.integration.runDir, criteria: [{ id: 'INT-01', result: 'PASS' }] }, exec)
-  } catch (err) { error = err }
-  assert.equal(error, null, 'PDF-only exposure must not run the TeX source usability precondition: ' + (error && error.message))
-  assert.equal(result.ok, true)
-  {
-    const receipt = JSON.parse(await fs.readFile(path.join(intRunAbs, 'acceptance.json'), 'utf8'))
-    // finalBuild capture: exposed final.tex + accepted PDF (no recorder in
-    // the run dir, so fls fields are absent).
-    assert.ok(receipt.finalBuild, 'tex acceptance must capture the finalBuild record')
-    assert.equal(receipt.finalBuild.sourcePath, 'final.tex')
-    assert.equal(receipt.finalBuild.sourceHash, sha256(master))
-    assert.equal(receipt.finalBuild.pdfPath, 'final.pdf')
-    assert.equal(receipt.finalBuild.pdfHash, sha256(finalPdf))
-    assert.equal(receipt.finalBuild.flsPath, undefined, 'no recorder present, no fls fields')
-    assert.equal(receipt.artifact.path, 'output.tex', 'tex default artifact path')
-    assert.equal(receipt.artifact.format, 'tex')
-  }
+  await write(intRunAbs, 'appendix.tex', master.replace('Publication body.', 'Appendix body.'))
+  await write(intRunAbs, 'appendix.pdf', finalPdf)
+  const review = () => recordAcceptance.execute({ runDir: inits.integration.runDir, criteria: [{ id: 'INT-01', result: 'PASS' }] }, exec)
+  await assert.rejects(review, /missing or invalid TeX build lineage for appendix\.tex/)
+  const appendix = await renderPreview.execute({ runDir: inits.integration.runDir, mainFile: 'appendix.tex' }, exec)
+  await assert.rejects(review, /missing or invalid TeX build lineage for final\.tex/)
+  const final = await renderPreview.execute({ runDir: inits.integration.runDir, mainFile: 'final.tex' }, exec)
+  assert.equal((await review()).ok, true)
+  const receipt = JSON.parse(await fs.readFile(path.join(intRunAbs, 'acceptance.json'), 'utf8'))
+  assert.deepEqual(receipt.finalBuilds, [appendix.build, final.build])
+  assert.equal(final.build.inputs.find((input) => input.path === 'final.tex').hash, sha256(master))
+  assert.equal(final.build.pdfPath, 'final.pdf')
+  assert.notEqual(final.build.pdfHash, sha256(finalPdf), 'preview rebuilds an unverified preexisting PDF')
+  assert.equal(receipt.artifact.path, 'output.tex')
+  assert.equal(receipt.artifact.format, 'tex')
+  assert.equal(receipt.artifact.sha256, sha256(cert))
 }
 
 

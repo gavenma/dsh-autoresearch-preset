@@ -258,6 +258,8 @@ const plan = canonicalPlan({
   ],
 })
 await fs.writeFile(path.join(projectDir, 'plan.json'), JSON.stringify(plan, null, 2) + '\n')
+const state = lib.projectstate.emptyState(plan, 'local')
+await fs.writeFile(path.join(projectDir, 'state.json'), JSON.stringify(state, null, 2) + '\n')
 const initRun = registered.get('autoresearch_init_run')
 const recordAcceptance = registered.get('autoresearch_record_acceptance')
 

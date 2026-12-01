@@ -38,7 +38,6 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 const hashBytes = async (file) => sha256(await fs.readFile(file))
 const isHex64 = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const NOW = '2026-01-01T00:00:00.000Z'
-const COORDINATOR_EPOCH = 1700000000 // deliberately != plan approval epoch (1767225600)
 
 const tempRoots = []
 async function makeTemp(prefix) {
@@ -293,6 +292,7 @@ const initRun = registered.get('autoresearch_init_run')
 const recordAcceptance = registered.get('autoresearch_record_acceptance')
 const texCheck = registered.get('autoresearch_tex_check')
 const nodeTransition = registered.get('autoresearch_node_transition')
+const renderPreview = registered.get('autoresearch_render_preview')
 assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounted source registers the lifecycle tools')
 
 {
@@ -325,15 +325,14 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   assert.equal(core.validatePlan(plan).ok, true, 'fixture plan must validate: ' + core.validatePlan(plan).errors?.join('; '))
   const projectDir = path.join(baseDir, '.research-agent', 'projects', projectId)
   await write(projectDir, 'plan.json', JSON.stringify(plan, null, 2) + '\n')
-  const state = lib.projectstate.emptyState(plan)
+  const state = lib.projectstate.emptyState(plan, 'local')
   await write(projectDir, 'state.json', JSON.stringify(state, null, 2) + '\n')
   const init = await initRun.execute({ projectId, nodeId: 'integration', issueId: 'SCRATCH-INT', issueTitle: 'integration', sourceType: 'local' }, exec)
   assert.equal(init.unbound, false, 'the run must bind to the node contract')
   const runDirAbs = path.join(baseDir, init.runDir)
 
-  const goodTex = '\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\n\\section{Main}\nThe value is $x^2$.\n\\end{document}\n'
+  const goodTex = '\\documentclass{article}\n\\usepackage{amsmath}\n\\begin{document}\n\\section{Main}\n\\input{context/section}\n\\end{document}\n'
   const brokenTex = '\\documentclass{article}\n\\begin{document}\nBroken \\undefinedcommandhere.\n\\bibliography{refs}\n\\end{document}\n'
-  const coordinatorDraft = '\\documentclass{article}\n\\begin{document}\nDraft.\n\\end{document}\n'
 
   // §10.1 through the mounted tool: tex_check on a genuinely broken bib
   // document returns a failing build record WITH the single recorded retry.
@@ -344,21 +343,29 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   assert.equal(brokenCheck.exitCode, 12)
   assert.deepEqual(brokenCheck.retriedExitCodes, [12], 'the mounted tool records the bounded retry')
 
-  // The coordinator now produces its accepted artifact and its own build with
-  // a chunk of build products in the run directory.
+  // Exercise the supported build route with a transitive, workspace-local input.
   await write(runDirAbs, 'final.tex', goodTex)
-  await write(runDirAbs, 'refs.bib', '@article{knuth, author={Donald Knuth}, title={LP}, journal={CJ}, year={1984}}\n')
-  execFileSync('latexmk', ['-pdf', '-interaction=nonstopmode', '-halt-on-error', '-file-line-error', '-recorder', 'final.tex'], {
-    cwd: runDirAbs,
-    env: { ...process.env, SOURCE_DATE_EPOCH: String(COORDINATOR_EPOCH) },
-    stdio: 'pipe',
-  })
-  for (const artifact of ['final.pdf', 'final.log', 'final.fls']) {
-    assert.ok(await fs.access(path.join(runDirAbs, artifact)).then(() => true).catch(() => false), 'the coordinator build must produce ' + artifact)
-  }
+  await write(baseDir, 'context/section.tex', '\\input{context/paragraph}\n')
+  await write(baseDir, 'context/paragraph.tex', 'The value is $x^2$.\n')
+  const firstPreview = await renderPreview.execute({ runDir: init.runDir }, exec)
+  assert.equal(firstPreview.ok, true)
+  assert.equal(firstPreview.reusedBuild, false)
+  assert.equal((await renderPreview.execute({ runDir: init.runDir }, exec)).reusedBuild, true)
+  const review = () => recordAcceptance.execute({ runDir: init.runDir, criteria: [{ id: 'INT-01', result: 'PASS' }] }, exec)
+  await write(baseDir, 'context/paragraph.tex', 'The value is $x^3$.\n')
+  await assert.rejects(review, /TeX build input changed: context\/paragraph\.tex/)
+  const secondPreview = await renderPreview.execute({ runDir: init.runDir }, exec)
+  assert.equal(secondPreview.reusedBuild, false)
+  assert.notEqual(secondPreview.pdfHash, firstPreview.pdfHash)
+  await write(runDirAbs, 'final.tex', goodTex.replace('{Main}', '{Updated}'))
+  await assert.rejects(review, /TeX build input changed: final\.tex/)
+  const thirdPreview = await renderPreview.execute({ runDir: init.runDir }, exec)
+  assert.equal(thirdPreview.reusedBuild, false)
+  assert.notEqual(thirdPreview.pdfHash, secondPreview.pdfHash)
+
   const before = {
     pdf: await hashBytes(path.join(runDirAbs, 'final.pdf')),
-    log: await hashBytes(path.join(runDirAbs, 'final.log')),
+    record: await hashBytes(path.join(runDirAbs, 'final.autoresearch-build.json')),
     fls: await hashBytes(path.join(runDirAbs, 'final.fls')),
     source: await hashBytes(path.join(runDirAbs, 'final.tex')),
   }
@@ -367,7 +374,7 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   assert.equal(accepted.ok, true, 'acceptance must pass: ' + JSON.stringify(accepted.receipt?.warnings))
   const after = {
     pdf: await hashBytes(path.join(runDirAbs, 'final.pdf')),
-    log: await hashBytes(path.join(runDirAbs, 'final.log')),
+    record: await hashBytes(path.join(runDirAbs, 'final.autoresearch-build.json')),
     fls: await hashBytes(path.join(runDirAbs, 'final.fls')),
     source: await hashBytes(path.join(runDirAbs, 'final.tex')),
   }
@@ -378,18 +385,20 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   const receipt = accepted.receipt
   assert.deepEqual(receipt, onDisk, 'the tool returns the complete persisted receipt (issue §8.2)')
 
-  // §6: finalBuild binds the coordinator's bytes …
-  assert.equal(receipt.finalBuild.sourcePath, 'final.tex')
-  assert.equal(receipt.finalBuild.sourceHash, before.source)
-  assert.equal(receipt.finalBuild.flsPath, 'final.fls')
-  assert.equal(receipt.finalBuild.flsHash, before.fls, 'finalBuild.flsHash is the coordinator recorder files hash')
-  assert.equal(receipt.finalBuild.pdfPath, 'final.pdf')
-  assert.equal(receipt.finalBuild.pdfHash, before.pdf, 'finalBuild.pdfHash is the coordinator PDF hash, not the verifier output')
+  const [build] = receipt.finalBuilds
+  assert.equal(receipt.finalBuilds.length, 1)
+  assert.deepEqual(build, thirdPreview.build)
+  assert.equal(build.sourcePath, 'final.tex')
+  assert.equal(build.inputs.find((input) => input.path === 'final.tex').hash, before.source)
+  assert.equal(build.flsPath, 'final.fls')
+  assert.equal(build.flsHash, before.fls, 'finalBuild.flsHash is the coordinator recorder files hash')
+  assert.equal(build.pdfPath, 'final.pdf')
+  assert.equal(build.pdfHash, before.pdf, 'finalBuild.pdfHash is the coordinator PDF hash, not the verifier output')
   // … and verificationBuild separately records the tool's own scratch build.
   assert.ok(receipt.verificationBuild, 'the receipt carries a verificationBuild record')
   assert.equal(receipt.verificationBuild.exitCode, 0)
   assert.equal(receipt.verificationBuild.pdfHash, receipt.tex.pdfHash, 'verificationBuild.pdfHash is the scratch build output')
-  assert.notEqual(receipt.verificationBuild.pdfHash, receipt.finalBuild.pdfHash, 'the two builds are distinct artifacts under distinct SOURCE_DATE_EPOCH pins')
+  assert.equal(receipt.verificationBuild.sourceDateEpoch, build.sourceDateEpoch)
   assert.equal(receipt.verificationBuild.retriedExitCodes, undefined, 'a clean first build retries nothing')
 
   // §8.2: every primary digest in the returned record is complete and equal
@@ -398,9 +407,9 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
     receiptHash: receipt.receiptHash,
     outputHash: receipt.outputHash,
     'artifact.sha256': receipt.artifact.sha256,
-    'finalBuild.sourceHash': receipt.finalBuild.sourceHash,
-    'finalBuild.flsHash': receipt.finalBuild.flsHash,
-    'finalBuild.pdfHash': receipt.finalBuild.pdfHash,
+    'finalBuild.sourceHash': build.inputs.find((input) => input.path === 'final.tex').hash,
+    'finalBuild.flsHash': build.flsHash,
+    'finalBuild.pdfHash': build.pdfHash,
     'verificationBuild.logHash': receipt.verificationBuild.logHash,
     'verificationBuild.flsHash': receipt.verificationBuild.flsHash,
     'verificationBuild.pdfHash': receipt.verificationBuild.pdfHash,
@@ -425,6 +434,7 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   })
   assert.equal(publishSet.ok, true, 'rebuildable publish set must pass against the receipt: ' + publishSet.errors?.join('; '))
   assert.equal(publishSet.entries.find((entry) => entry.destinationPath === 'final.pdf')?.hash, before.pdf)
+  assert.equal(publishSet.entries.find((entry) => entry.destinationPath === 'context/paragraph.tex')?.sourcePath, 'context/paragraph.tex')
 
   // §10.2: rebuilding through tex_check with an EMPTY declared list records
   // the derived list once and emits no per-item drift noise.
@@ -456,7 +466,7 @@ assert.ok(initRun && recordAcceptance && texCheck && nodeTransition, 'the mounte
   const nodeTransitionSchema = core.generateToolSchemas().autoresearch_node_transition
   assert.equal(Object.hasOwn(nodeTransitionSchema.properties, 'receipt'), false, 'the generated tool schema has no receipt parameter')
   assert.equal(Object.hasOwn(core.TOOL_SCHEMA_OPEN_PATH_ALLOWLIST, 'autoresearch_node_transition.receipt'), false, 'the open-object allowlist entry is gone with the parameter')
-  assert.match(nodeTransition.description ?? '', /receipts/i, 'the tool description documents that receipts are written by finalize')
+  assert.match(nodeTransition.description ?? '', /autoresearch_close_node/, 'the tool description points to the completion entry point')
 
   // …and a post-acceptance change of the accepted PDF is still detected by
   // the rebuildable re-hash (finalize semantics are unchanged by the split).

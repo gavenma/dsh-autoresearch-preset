@@ -44,7 +44,7 @@ const plan = canonicalPlan({
     canonicalNode({ id: 'integration', kind: 'integration', roles: ['research_integration_editor', 'research_integration_verifier'], title: 'Integration', expectedOutcome: 'Final.', acceptance: [criterion('INT-01', 'Final.')], dependsOn: ['consumer'] }),
   ],
 })
-const state = createLibraries.projectstate.emptyState(plan)
+const state = createLibraries.projectstate.emptyState(plan, 'local')
 for (const node of plan.nodes) {
   Object.assign(state.nodes[node.id], {
     status: 'done', issueId: node.id + '-issue', identifier: node.id.toUpperCase(), url: 'https://example.invalid/' + node.id, linearState: 'Done',

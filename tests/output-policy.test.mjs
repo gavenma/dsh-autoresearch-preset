@@ -70,6 +70,9 @@ function makeMount(baseDir) {
     async readText(target) { return await fs.readFile(target, 'utf8') },
     async writeText(target, content, options = {}) {
       await fs.mkdir(path.dirname(target), { recursive: true })
+      if (options.kind === 'replaceIfVersion' && (await this.stat(target))?.version !== options.version) {
+        throw Object.assign(new Error('version changed'), { code: 'FS_STALE_VERSION' })
+      }
       await fs.writeFile(target, content, options.kind === 'createIfAbsent' ? { flag: 'wx' } : undefined)
     },
     async readBytes(target, maxBytes) {
@@ -80,7 +83,12 @@ function makeMount(baseDir) {
     },
     async readJson(target) { try { return JSON.parse(await fs.readFile(target, 'utf8')) } catch { return undefined } },
     async writeJson(target, value) { await this.writeText(target, JSON.stringify(value, null, 2) + '\n') },
-    async stat(target) { try { return await fs.stat(target) } catch { return undefined } },
+    async stat(target) {
+      try {
+        const info = await fs.stat(target, { bigint: true })
+        return { type: info.isDirectory() ? 'directory' : 'file', size: Number(info.size), version: info.mtimeNs.toString() }
+      } catch { return undefined }
+    },
     async lstat(target) {
       try { const info = await fs.lstat(target); return { type: info.isSymbolicLink() ? 'symlink' : (info.isDirectory() ? 'directory' : 'file') } } catch { return undefined }
     },
@@ -111,11 +119,12 @@ function makeMount(baseDir) {
         if (!found) throw new Error('Executable not resolvable: ' + name)
         return found
       },
-      spawn({ argv, cwd }) {
+      spawn({ argv, cwd, stdio }) {
         const child = nodeSpawn(argv[0], argv.slice(1), { cwd: cwd ?? baseDir })
+        const pipedStdout = stdio?.stdout === 'pipe'
         const out = []
         const err = []
-        child.stdout.on('data', (d) => out.push(d))
+        if (!pipedStdout) child.stdout.on('data', (d) => out.push(d))
         child.stderr.on('data', (d) => err.push(d))
         const done = new Promise((resolve) => {
           child.on('close', (code) => resolve({ exitCode: code ?? 1 }))
@@ -123,6 +132,8 @@ function makeMount(baseDir) {
         })
         return {
           done,
+          stdin: child.stdin,
+          stdout: pipedStdout ? child.stdout : undefined,
           collected: {
             stdout: { readFrom: async () => ({ text: Buffer.concat(out).toString('utf8') }) },
             stderr: { readFrom: async () => ({ text: Buffer.concat(err).toString('utf8') }) },
@@ -178,22 +189,14 @@ const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-output-pol
 // ── fixture scaffolding ─────────────────────────────────────────────────────
 const NOW = '2026-01-01T00:00:00.000Z'
 
-function makeReceipt({ projectId, nodeId, digest, outputHash, format = 'tex', outputPath = 'output.tex', finalBuild = null }) {
-  return {
-    kind: 'acceptance-receipt',
-    projectId,
-    planRevision: 1,
-    nodeId,
-    nodeContractDigest: digest,
-    nodeRevision: 1,
-    outputHash,
-    artifact: { path: outputPath, format, sha256: outputHash },
-    finalBuild,
-    artifactFormat: format,
-    criteria: [],
-    overall: 'PASS',
-    receiptHash: sha256('receipt-' + projectId + '-' + nodeId),
+function makeReceipt({ projectId, nodeId, digest, outputHash, format = 'tex', outputPath = 'output.tex', finalBuilds = [] }) {
+  const body = {
+    kind: 'acceptance-receipt', projectId, planRevision: 1, nodeId, nodeContractDigest: digest, nodeRevision: 1,
+    outputHash, artifact: { path: outputPath, format, sha256: outputHash }, finalBuilds, verificationBuild: null,
+    artifactFormat: format, criteria: [], expectedCategories: [], commandChecks: [], warnings: [],
+    issuedAt: NOW, issuedBy: 'fixture', overall: 'PASS', failedCriteria: [], waiverNotes: [],
   }
+  return { ...body, receiptHash: core.sha256Text(core.stableStringify(body)) }
 }
 
 function makeRunJson({ runId, issueId, outputRoot = 'outputs' }) {
@@ -213,14 +216,16 @@ async function setupProject({ projectId, plan, runs, stateNodes, skipValidation 
     const validation = core.validatePlan(plan)
     assert.equal(validation.ok, true, 'fixture plan must validate: ' + validation.errors.join('; '))
   }
+  const nodeStates = []
   const state = {
     kind: 'project-state',
     projectId,
     marker: 'autoresearch-project:' + projectId,
     createdAt: NOW,
     updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
     integrationRevision: 1,
+    integration: { epoch: 1, lastKnownGood: null, feedback: [] },
     nodes: {},
     commentCursors: {},
     lastError: '',
@@ -245,13 +250,14 @@ async function setupProject({ projectId, plan, runs, stateNodes, skipValidation 
       writtenAt: NOW,
       contract,
     }, null, 2) + '\n')
-    const receipt = run.receipt ?? makeReceipt({ projectId, nodeId, digest, outputHash: run.outputHash, format: contract.artifactFormat, outputPath: run.artifactPath ?? (contract.artifactFormat === 'tex' ? 'output.tex' : 'final.md'), finalBuild: run.finalBuild ?? null })
+    const receipt = run.receipt ?? makeReceipt({ projectId, nodeId, digest, outputHash: run.outputHash, format: contract.artifactFormat, outputPath: run.artifactPath ?? (contract.artifactFormat === 'tex' ? 'output.tex' : 'final.md'), finalBuilds: run.finalBuilds ?? [] })
     await write(runDirAbs, 'acceptance.json', JSON.stringify(receipt, null, 2) + '\n')
     if (run.ledger !== undefined) {
       await write(runDirAbs, 'node-output.json', JSON.stringify(run.ledger ?? { ledgerVersion: 1, nodeId, outputHash: run.outputHash, nodeRevision: 1, contractDigest: digest, artifactFormat: contract.artifactFormat, contributions: [{ id: 'main', importance: 'required', mutability: 'editable', evidence: [] }] }, null, 2) + '\n')
     }
+    if (nodeId !== (plan.integrationId ?? 'integration')) nodeStates.push({ nodeId, contractDigest: digest, outputHash: receipt.outputHash, acceptanceHash: receipt.receiptHash })
     state.nodes[nodeId] = {
-      status: 'done',
+      status: nodeId === (plan.integrationId ?? 'integration') ? 'in_progress' : 'done',
       issueId: run.issueId,
       identifier: run.issueId,
       url: '',
@@ -262,20 +268,26 @@ async function setupProject({ projectId, plan, runs, stateNodes, skipValidation 
       currentPass: 1,
       hasFinal: true,
       finalCommentId: '',
-      receipts: ['fixture-receipt-' + nodeId],
+      receipts: [receipt.receiptHash, receipt.outputHash],
       updatedAt: NOW,
     }
   }
   if (stateNodes) for (const [nodeId, patch] of Object.entries(stateNodes)) state.nodes[nodeId] = { ...state.nodes[nodeId], ...patch }
+  if (state.integration && !skipValidation) state.integration.inputDigest = core.computeInputDigest(core.projectContract(plan), nodeStates)
   await write(projectDir, 'state.json', JSON.stringify(state, null, 2) + '\n')
   return { projectDir, digests }
 }
 
+async function closeArgs(runDir) {
+  const contract = JSON.parse(await fs.readFile(path.join(baseDir, runDir, 'node-contract.json'), 'utf8'))
+  return { runDir, baseDir, projectId: contract.projectId, nodeId: contract.nodeId }
+}
+
 async function expectFinalizeError(mount, runRel, pattern, extraArgs = {}) {
-  const finalize = mount.registered.get('autoresearch_finalize_run')
+  const finalize = mount.registered.get('autoresearch_close_node')
   let error = null
   try {
-    await finalize.execute({ runDir: runRel, baseDir, ...extraArgs }, mount.exec)
+    await finalize.execute({ ...await closeArgs(runRel), ...extraArgs }, mount.exec)
   } catch (err) { error = err }
   assert.ok(error, 'finalize must throw')
   assert.match(String(error.message), pattern, 'unexpected error: ' + String(error.message))
@@ -423,13 +435,25 @@ const grfPlan = canonicalPlan({
     canonicalNode({ id: 'integration', kind: 'integration', roles: ['research_integration_editor', 'research_integration_verifier'], expectedOutcome: 'Final.', acceptance: [criterion('INT-01', 'Final.')], outputContract: { artifactPath: 'output.tex', texMode: 'standalone' }, dependsOn: ['author'] }),
   ],
 })
-const grfFinalBuild = {
-  sourcePath: 'final.tex',
-  sourceHash: sha256(finalTex),
-  flsPath: 'final.fls',
-  flsHash: sha256(fls),
-  pdfPath: 'final.pdf',
-  pdfHash: sha256(finalPdf),
+function fixtureTexBuild(runRel, files, flsText) {
+  const used = new Set(flsText.split('\n').filter((line) => line.startsWith('INPUT ')).map((line) => line.slice(6)))
+  return core.texBuildRecord({
+    sourcePath: 'final.tex', pdfPath: 'final.pdf', pdfHash: sha256(files['final.pdf']),
+    flsPath: 'final.fls', flsHash: sha256(flsText), recorderHash: sha256(flsText),
+    command: ['latexmk', '-pdf', '-recorder', 'final.tex'], sourceDateEpoch: null,
+    inputs: Object.keys(files).filter((path) => used.has(path) || path.endsWith('.bib')).sort().map((path) => ({
+      path, sourcePath: runRel + '/' + path, hash: sha256(files[path]), used: used.has(path),
+    })),
+  })
+}
+const grfInputs = {
+  'final.tex': finalTex,
+  'final.pdf': finalPdf,
+  'sec-author.tex': secAuthor,
+  'figure-1.pdf': figurePdf,
+  'custom.sty': customSty,
+  'references.bib': referencesBib,
+  'extra-bib.bib': extraBib,
 }
 {
   const intRunRel = path.join('.research-agent', 'runs', 'GRF-INT', '2026-01-01T00-00-00-integration')
@@ -443,7 +467,7 @@ const grfFinalBuild = {
         files: { 'output.tex': 'Author fragment output.\n' }, ledger: {},
       },
       integration: {
-        issueId: 'GRF-INT', runRel: intRunRel, outputHash: sha256(outputTex), finalBuild: grfFinalBuild,
+        issueId: 'GRF-INT', runRel: intRunRel, outputHash: sha256(outputTex), finalBuilds: [fixtureTexBuild(intRunRel, grfInputs, fls)],
         files: {
           'output.tex': outputTex,
           'output.pdf': outputPdf,
@@ -463,19 +487,19 @@ const grfFinalBuild = {
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', currentStep: 'pass_02_scoring', currentPass: 2, hasFinal: false, linearState: 'In Progress', receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', currentStep: 'pass_02_scoring', currentPass: 2, hasFinal: false, linearState: 'In Progress', receipts: [] } },
   })
   const stateBefore = JSON.parse(await fs.readFile(path.join(projectDir, 'state.json'), 'utf8'))
 
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(intRunRel), mount.exec)
   assert.equal(result.contract.bound, true)
   const runAfter = JSON.parse(await fs.readFile(path.join(baseDir, intRunRel, 'run.json'), 'utf8'))
   assert.equal(runAfter.status, 'complete', 'successful finalize must complete the run')
 
   // Journal merged with preservation.
-  assert.equal(result.journalSync.action, 'merged')
+  assert.equal(result.journalSync.status, 'done')
   const stateAfter = JSON.parse(await fs.readFile(path.join(projectDir, 'state.json'), 'utf8'))
   const intEntry = stateAfter.nodes.integration
   assert.equal(intEntry.status, 'done')
@@ -489,22 +513,14 @@ const grfFinalBuild = {
   // Project publish: EXACT exposure-driven tree.
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   assert.equal(result.projectPublish.mode, undefined, 'no publish-mode marker in the canonical publish result')
-  assert.equal(result.projectPublish.closureSource, 'source-support')
-  // Last-known-good integration (plan §8.4): a successful integration
-  // publish records the operational pointer that feedback authority gating
-  // is measured against.
-  assert.ok(result.projectPublish.lastKnownGood, 'a successful integration publish records the LKG pointer')
-  assert.match(result.projectPublish.lastKnownGood.manifestDigest, /^[0-9a-f]{64}$/)
-  assert.equal(result.projectPublish.lastKnownGood.inputDigest, null, 'no integrationInputDigest was supplied')
-  assert.ok(result.projectPublish.lastKnownGood.publishedAt)
-  assert.deepEqual(stateAfter.integration?.lastKnownGood, result.projectPublish.lastKnownGood, 'the LKG pointer is persisted in the state journal')
-  const lkgBeforeInvalid = stateAfter.integration.lastKnownGood
-  await expectFinalizeError(mount, intRunRel, /64-hex integration input digest/, { integrationInputDigest: 'not-hex' })
-  const stateAfterInvalid = JSON.parse(await fs.readFile(path.join(projectDir, 'state.json'), 'utf8'))
-  assert.deepEqual(stateAfterInvalid.integration?.lastKnownGood, lkgBeforeInvalid, 'a rejected integrationInputDigest must not touch the LKG pointer')
+  assert.equal(result.projectPublish.closureSource, 'rebuild')
+  const lastKnownGood = stateAfter.integration.lastKnownGood
+  assert.match(lastKnownGood.manifestDigest, /^[0-9a-f]{64}$/)
+  assert.equal(lastKnownGood.inputDigest, stateBefore.integration.inputDigest)
+  assert.ok(lastKnownGood.publishedAt)
   assert.deepEqual(result.deliverables, [], 'contract-bound runs must not publish per-issue folders')
   const outputsDir = path.join(baseDir, 'outputs')
-  const tree = await walk(outputsDir)
+  const tree = (await walk(outputsDir)).filter((entry) => entry.startsWith('grf-proj/'))
   assert.deepEqual(tree, [
     'grf-proj/MANIFEST.json',
     'grf-proj/audit/audit-certificate.pdf',
@@ -552,7 +568,7 @@ const grfFinalBuild = {
   assert.equal(entryOf('custom.sty').sourceRule, 'rebuild', 'fls-only input is rebuild')
   assert.equal(entryOf('custom.sty').requiredBy, 'rebuild(final.fls)')
   assert.equal(entryOf('extra-bib.bib').sourceRule, 'rebuild', 'bib union entry')
-  assert.equal(entryOf('extra-bib.bib').requiredBy, 'rebuild(bib:extra-bib)')
+  assert.equal(entryOf('extra-bib.bib').requiredBy, 'rebuild(final.fls)')
   assert.equal(entryOf('references.bib').sourceRule, 'declared', 'declared bib wins dedup')
   assert.equal(entryOf('audit/audit-certificate.tex').sourceRule, 'audit')
   assert.equal(entryOf('audit/audit-certificate.tex').requiredBy, 'diagnostic-mapping(output.tex)')
@@ -563,30 +579,24 @@ const grfFinalBuild = {
   }
   assert.deepEqual(man.preservedExisting, [], 'no user files yet')
 
-  // ── idempotence: user files + re-finalize + mtime stability ──────────────
-  // (The manifest legitimately rewrites ONCE to record the newly preserved
-  // user files; a further re-finalize then changes no bytes or timestamps.)
+  // A repeated completion keeps the committed journal and outputs stable.
   const sentinel = path.join(outputsDir, 'grf-proj', 'sentinel-user-file.txt')
   await fs.writeFile(sentinel, 'user file, never prune\n')
   const gavenDecoy = path.join(outputsDir, 'grf-proj', 'GAV-99', 'report.md')
   await fs.mkdir(path.dirname(gavenDecoy), { recursive: true })
   await fs.writeFile(gavenDecoy, '# existing GAV report, never touch\n')
-  const second = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
-  assert.equal(second.projectPublish.ok, true, JSON.stringify(second.projectPublish.errors))
-  assert.equal(second.projectPublish.copied.length, 0, 'same-hash re-finalize must not copy deliverables: ' + JSON.stringify(second.projectPublish.copied))
-  assert.equal(second.journalSync.action, 'current', 'repeat journal sync must be a no-op')
-  const man2 = JSON.parse(await fs.readFile(path.join(outputsDir, 'grf-proj', 'MANIFEST.json'), 'utf8'))
-  const preservedPaths = man2.preservedExisting.map((item) => item.path).sort()
-  assert.deepEqual(preservedPaths, ['GAV-99/report.md', 'sentinel-user-file.txt'], 'preservedExisting inventory: ' + JSON.stringify(preservedPaths))
-  assert.ok(!man2.entries.some((entry) => entry.path === 'sentinel-user-file.txt'), 'user file must not be a managed entry')
+  const second = await finalize.execute(await closeArgs(intRunRel), mount.exec)
+  assert.equal(second.projectPublish.skipped, true)
+  assert.equal(second.completionId, result.completionId)
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(projectDir, 'state.json'), 'utf8')), stateAfter)
   const mtimeBefore = [
     fsSync.statSync(path.join(outputsDir, 'grf-proj', 'final.tex')),
     fsSync.statSync(path.join(outputsDir, 'grf-proj', 'MANIFEST.json')),
   ].map((info) => info.mtimeMs)
-  const third = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
+  const third = await finalize.execute(await closeArgs(intRunRel), mount.exec)
   assert.equal(third.projectPublish.ok, true, JSON.stringify(third.projectPublish.errors))
-  assert.equal(third.projectPublish.copied.length, 0, 'steady-state re-finalize must not copy anything: ' + JSON.stringify(third.projectPublish.copied))
-  assert.equal(third.journalSync.action, 'current', 'repeat journal sync must be a no-op')
+  assert.equal(third.projectPublish.skipped, true)
+  assert.equal(third.completionId, result.completionId)
   const mtimeAfter = [
     fsSync.statSync(path.join(outputsDir, 'grf-proj', 'final.tex')),
     fsSync.statSync(path.join(outputsDir, 'grf-proj', 'MANIFEST.json')),
@@ -599,18 +609,15 @@ const grfFinalBuild = {
   assert.ok(!outputsTop.some((name) => name.startsWith('.publish-tmp-')), 'no staging leftovers: ' + JSON.stringify(outputsTop))
   const stableTree = (await walk(outputsDir)).sort()
 
-  // ── finalBuild staleness: changed master must block rebuild publish ───────
+  // Preflight detects drift even after an idempotent close has committed.
   await fs.writeFile(path.join(baseDir, intRunRel, 'final.tex'), finalTex + '\n% drift\n')
-  await expectFinalizeError(mount, intRunRel, /finalBuild record is stale/)
-  // The run stays repairable: a failed publish must not corrupt the
-  // published tree or the acceptance binding.
-  const treeAfterFail = (await walk(outputsDir)).sort()
-  assert.deepEqual(treeAfterFail, stableTree, 'failed publish must not change the published tree')
-  // Restore → publish works again (idempotent, same hashes).
+  const preflight = mount.registered.get('autoresearch_publish_preflight')
+  const stale = await preflight.execute(await closeArgs(intRunRel), mount.exec)
+  assert.equal(stale.ok, false)
+  assert.match(JSON.stringify(stale.violations), /TeX build input changed: final\.tex/)
+  assert.deepEqual((await walk(outputsDir)).sort(), stableTree)
   await fs.writeFile(path.join(baseDir, intRunRel, 'final.tex'), finalTex)
-  const restored = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
-  assert.equal(restored.projectPublish.ok, true, JSON.stringify(restored.projectPublish.errors))
-  assert.equal(restored.projectPublish.copied.length, 0, 'restored same-hash publish must not copy: ' + JSON.stringify(restored.projectPublish.copied))
+  assert.equal((await preflight.execute(await closeArgs(intRunRel), mount.exec)).ok, true)
   // No retained staging left behind by the failed attempt (preflight failure
   // happens before staging; a recovery would clean it anyway).
   assert.ok(!(await fs.readdir(outputsDir)).some((name) => name.startsWith('.publish-tmp-')), 'no staging leftovers after failure')
@@ -647,11 +654,11 @@ const grfFinalBuild = {
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(intRunRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   const tree = await walk(path.join(baseDir, 'outputs', 'md-proj'))
   assert.deepEqual(tree.sort(), ['MANIFEST.json', 'appendix/notes.md', 'report.md'].sort(), 'markdown exposure: ' + JSON.stringify(tree))
@@ -688,24 +695,21 @@ const grfFinalBuild = {
     plan: pdfPlan,
     runs: {
       integration: {
-        issueId: 'PDF-INT', runRel: intRunRel, outputHash: sha256(outputTex),
+        issueId: 'PDF-INT', runRel: intRunRel, outputHash: sha256(outputTex), finalBuilds: [fixtureTexBuild(intRunRel, grfInputs, fls)],
         files: {
           'output.tex': outputTex,
           'output.pdf': outputPdf,
-          'final.tex': finalTex,
-          'final.pdf': finalPdf,
+          ...grfInputs,
           'final.fls': fls,
-          'sec-author.tex': secAuthor,
-          'figure-1.pdf': figurePdf,
         },
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(intRunRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   const tree = await walk(path.join(baseDir, 'outputs', 'pdf-proj'))
   assert.deepEqual(tree.sort(), ['MANIFEST.json', 'final.pdf'].sort(), 'PDF-only exposure must not synthesize a source closure: ' + JSON.stringify(tree))
@@ -810,7 +814,7 @@ const grfFinalBuild = {
   await write(baseDir, path.join(runRel, 'node-contract.json'), JSON.stringify({ kind: 'node-contract', projectId: 'valbad-proj', projectName: 'VALBAD', nodeId: 'integration', artifactRoot: '.research-agent', planRevision: 1, contractDigest: digest, artifactFormat: 'tex', writtenAt: NOW, contract }, null, 2) + '\n')
   await write(baseDir, path.join(runRel, 'acceptance.json'), JSON.stringify(makeReceipt({ projectId: 'valbad-proj', nodeId: 'integration', digest, outputHash: sha256(outputTex) }), null, 2) + '\n')
   await write(baseDir, path.join(runRel, 'output.tex'), outputTex)
-  await write(projectDir, 'state.json', JSON.stringify({ kind: 'project-state', projectId: 'valbad-proj', marker: 'autoresearch-project:valbad-proj', createdAt: NOW, updatedAt: NOW, project: {}, integrationRevision: 1, nodes: { integration: { status: 'running', issueId: 'VALBAD-INT', identifier: 'VALBAD-INT', url: '', linearState: '', runDir: runRel, runStatus: 'in-progress', currentStep: '', currentPass: 1, hasFinal: false, finalCommentId: '', receipts: [], updatedAt: NOW } }, commentCursors: {}, lastError: '' }, null, 2) + '\n')
+  await write(projectDir, 'state.json', JSON.stringify({ kind: 'project-state', projectId: 'valbad-proj', marker: 'autoresearch-project:valbad-proj', createdAt: NOW, updatedAt: NOW, project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1, nodes: { integration: { status: 'in_progress', issueId: 'VALBAD-INT', identifier: 'VALBAD-INT', url: '', linearState: '', runDir: runRel, runStatus: 'in-progress', currentStep: '', currentPass: 1, hasFinal: false, finalCommentId: '', receipts: [], updatedAt: NOW } }, commentCursors: {}, lastError: '' }, null, 2) + '\n')
   const mount = makeMount(baseDir)
   await expectFinalizeError(mount, runRel, /projectContract\.deliverables must be an explicit array/)
   assert.ok(!await dirExists(path.join(baseDir, 'outputs', 'valbad-proj')), 'rejected contract must not create a folder')
@@ -845,7 +849,7 @@ const grfFinalBuild = {
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
   await expectFinalizeError(mount, runRel, /reserved internal name.*diagnosticMappings/s)
@@ -881,11 +885,11 @@ const grfFinalBuild = {
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: runRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(runRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   const tree = await walk(path.join(baseDir, 'outputs', 'aud-proj'))
   assert.deepEqual(tree.sort(), ['MANIFEST.json', 'audit/certificate.tex'].sort(), 'audit-only publish: ' + JSON.stringify(tree))
@@ -926,14 +930,14 @@ const grfFinalBuild = {
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: runRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(runRel), mount.exec)
   assert.equal(result.projectPublish.ok, true)
   assert.equal(result.projectPublish.skipped, true)
-  assert.match(String(result.projectPublish.reason), /nothing exposed/)
+  assert.match(String(result.projectPublish.reason), /No project exposure requested/)
   assert.ok(!await dirExists(path.join(baseDir, 'outputs', 'empty-proj')), 'empty exposure must not create a folder')
 
   // Bound non-integration run: no visible output at all.
@@ -959,12 +963,12 @@ const grfFinalBuild = {
     projectId: 'ni-proj',
     plan: nonIntPlan,
     runs: { work: { issueId: 'NI-WORK', runRel: workRunRel, outputHash: sha256('Work output.\n'), files: { 'output.tex': 'Work output.\n' }, ledger: {} } },
-    stateNodes: { work: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { work: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
-  const nonInt = await finalize.execute({ runDir: workRunRel, baseDir }, mount.exec)
+  const nonInt = await finalize.execute(await closeArgs(workRunRel), mount.exec)
   assert.deepEqual(nonInt.deliverables, [])
   assert.equal(nonInt.projectPublish.skipped, true)
-  assert.match(String(nonInt.projectPublish.reason), /non-integration/)
+  assert.match(String(nonInt.projectPublish.reason), /No project exposure requested/)
   assert.ok(!await dirExists(path.join(baseDir, 'outputs', 'NI-WORK')), 'bound non-integration runs must not create outputs/<issueId>/')
 }
 
@@ -991,6 +995,7 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
     'output.tex': outputTex,
     'final.tex': '\\documentclass{article}\n\\begin{document}\nFail.\n\\end{document}\n',
     'final.pdf': finalPdf,
+    'final.fls': 'INPUT final.tex\nOUTPUT final.pdf\n',
     ...extraFiles,
   }
   if (conflictWorkspace !== null) await write(baseDir, conflictWorkspace, '# workspace version\n')
@@ -1002,8 +1007,8 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
   await setupProject({
     projectId,
     plan,
-    runs: { integration: { issueId: projectId.toUpperCase().replace(/[^A-Z0-9-]/g, '-') + '-INT', runRel, outputHash: sha256(outputTex), files, ledger: {} } },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    runs: { integration: { issueId: projectId.toUpperCase().replace(/[^A-Z0-9-]/g, '-') + '-INT', runRel, outputHash: sha256(outputTex), finalBuilds: [fixtureTexBuild(runRel, files, files['final.fls'])], files, ledger: {} } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
     skipValidation,
   })
   return runRel
@@ -1043,7 +1048,7 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
   assert.ok(!await dirExists(path.join(baseDir, 'outputs', 'conf-proj')), 'conflict must not create a folder')
   // Identical content in multiple roots → accepted with a warning.
   await fs.writeFile(path.join(baseDir, 'shared.md'), '# integration version\n')
-  const okResult = await mount.registered.get('autoresearch_finalize_run').execute({ runDir: confRunRel, baseDir }, mount.exec)
+  const okResult = await mount.registered.get('autoresearch_close_node').execute(await closeArgs(confRunRel), mount.exec)
   assert.equal(okResult.projectPublish.ok, true, JSON.stringify(okResult.projectPublish.errors))
   assert.ok(okResult.projectPublish.warnings.some((w) => w.includes('shared.md') && w.includes('identical content')), JSON.stringify(okResult.projectPublish.warnings))
   assert.equal(sha256(await fs.readFile(path.join(baseDir, 'outputs', 'conf-proj', 'shared.md'))), sha256('# integration version\n'))
@@ -1084,31 +1089,33 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
         ledger: {},
       },
     },
-    stateNodes: { integration: { status: 'running', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
+    stateNodes: { integration: { status: 'in_progress', runStatus: 'in-progress', hasFinal: false, receipts: [] } },
   })
   const v1Content = 'v1 final\n'
   const v1Hash = sha256(v1Content)
   const projDir = path.join(baseDir, 'outputs', 'rr-proj')
-  await write(projDir, 'final.tex', v1Content)
+  const priorManifest = JSON.stringify({ kind: 'publish-manifest', projectId: 'rr-proj', entries: [{ path: 'final.tex', hash: v1Hash }] }) + '\n'
+  await write(projDir, 'MANIFEST.json', priorManifest)
+  await write(projDir, 'final.tex', 'uncommitted replacement\n')
   await write(projDir, 'final.pdf', 'crash-bytes\n')
-  const stagingName = lib.helpers.tempStagingName('RR-INT')
+  const stagingName = '.publish-tmp-' + core.digestOf('rr-proj')
   const stagingDir = path.join(baseDir, 'outputs', stagingName)
   await write(stagingDir, 'marker.json', JSON.stringify({
-    kind: 'publish-staging-marker', ownerId: 'RR-INT', runId: 'RR-INT', operation: 'publish-transaction', projectId: 'rr-proj',
+    kind: 'publish-staging-marker', ownerId: 'prior-run', runId: 'prior-run', operation: 'publish-transaction', projectId: 'rr-proj',
     state: 'installing', runDir: runRel,
     createdAt: '2026-01-01T20:00:00.000Z', expiresAt: '2026-01-01T20:15:00.000Z',
   }, null, 2) + '\n')
   await write(stagingDir, 'journal.json', JSON.stringify({
-    kind: 'publish-staging-marker', ownerId: 'RR-INT', runId: 'RR-INT', projectId: 'rr-proj', createdAt: '2026-01-01T20:00:00.000Z',
-    snapshot: [{ path: 'final.tex', hash: v1Hash }, { path: 'MANIFEST.json', hash: '' }],
+    kind: 'publish-staging-marker', ownerId: 'prior-run', runId: 'prior-run', projectId: 'rr-proj', createdAt: '2026-01-01T20:00:00.000Z',
+    snapshot: [{ path: 'final.tex', hash: v1Hash }, { path: 'MANIFEST.json', hash: sha256(priorManifest) }],
     backups: ['final.tex'],
     installedNew: ['final.pdf'],
   }, null, 2) + '\n')
   await write(stagingDir, 'backup/final.tex', v1Content)
 
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: runRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(runRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   // The crash's partially installed bytes are gone; the new publish stands.
   assert.equal(await fs.readFile(path.join(projDir, 'final.tex'), 'utf8'), 'v2 final\n')
@@ -1199,21 +1206,21 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
   assert.equal(mismatchRes.status, 1, 'project-id mismatch must fail: ' + mismatchRes.stdout)
   assert.match(mismatchRes.stderr, /project-id mismatch/)
 
-  // finalBuild verification: wrong hash → rejected.
-  const badBuildFile = path.join(baseDir, 'bad-final-build.json')
-  await fs.writeFile(badBuildFile, JSON.stringify({ sourcePath: 'final.tex', sourceHash: sha256('wrong bytes\n'), pdfPath: 'final.pdf', pdfHash: sha256(finalPdf) }))
-  const badBuildRes = spawnSync(process.execPath, [scriptPath, '--base-dir', baseDir, '--project-id', 'grf-proj', '--source-root', path.join(baseDir, grfRunRel), '--final-build-file', badBuildFile], { encoding: 'utf8', cwd: baseDir })
-  assert.equal(badBuildRes.status, 1, 'finalBuild hash mismatch must fail: ' + badBuildRes.stdout)
-  assert.match(badBuildRes.stderr, /finalBuild verification failed/)
-  const backslashBuildFile = path.join(baseDir, 'backslash-final-build.json')
-  await fs.writeFile(backslashBuildFile, JSON.stringify({ sourcePath: 'sub\\final.tex', sourceHash: sha256('wrong bytes\n') }))
-  const backslashBuildRes = spawnSync(process.execPath, [scriptPath, '--base-dir', baseDir, '--project-id', 'grf-proj', '--source-root', path.join(baseDir, grfRunRel), '--final-build-file', backslashBuildFile], { encoding: 'utf8', cwd: baseDir })
-  assert.equal(backslashBuildRes.status, 1)
-  assert.match(backslashBuildRes.stderr, /must be a safe relative path/)
+  const goodBuild = fixtureTexBuild(grfRunRel, grfInputs, fls)
+  const badBuild = core.texBuildRecord({ ...goodBuild, inputs: goodBuild.inputs.map((input) =>
+    input.path === 'final.tex' ? { ...input, hash: sha256('wrong bytes\n') } : input) })
+  const badBuildFile = path.join(baseDir, 'bad-final-builds.json')
+  await fs.writeFile(badBuildFile, JSON.stringify([badBuild]))
+  const bad = await runScript(['--final-builds-file', badBuildFile])
+  assert.equal(bad.code, 1)
+  assert.match(bad.stderr, /TeX build input changed: final\.tex/)
+  const backslashBuildFile = path.join(baseDir, 'backslash-final-builds.json')
+  await fs.writeFile(backslashBuildFile, JSON.stringify([{ ...goodBuild, sourcePath: 'sub\\final.tex' }]))
+  const invalid = await runScript(['--final-builds-file', backslashBuildFile])
+  assert.equal(invalid.code, 1)
+  assert.match(invalid.stderr, /requires an array of canonical TeX build lineage records/)
 
-  // Reviewed override (PDF-only historical republish): verifies the accepted
-  // PDF with a correct finalBuild file, publishes ONLY the exposed PDF,
-  // prunes the previously managed set, and never touches GAV-99.
+  // Reviewed PDF-only exposure prunes the managed set and preserves user files.
   const overrideFile = path.join(baseDir, 'republish-override.json')
   await fs.writeFile(overrideFile, JSON.stringify({
     projectId: 'grf-proj',
@@ -1221,8 +1228,8 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
     rebuildable: false,
   }))
   const goodBuildFile = path.join(baseDir, 'good-final-build.json')
-  await fs.writeFile(goodBuildFile, JSON.stringify({ sourcePath: 'final.tex', sourceHash: sha256(finalTex), pdfPath: 'final.pdf', pdfHash: sha256(finalPdf) }))
-  const writeRes = spawnSync(process.execPath, [scriptPath, '--base-dir', baseDir, '--project-id', 'grf-proj', '--source-root', path.join(baseDir, grfRunRel), '--deliverables-file', overrideFile, '--final-build-file', goodBuildFile, '--write'], { encoding: 'utf8', cwd: baseDir })
+  await fs.writeFile(goodBuildFile, JSON.stringify([goodBuild]))
+  const writeRes = spawnSync(process.execPath, [scriptPath, '--base-dir', baseDir, '--project-id', 'grf-proj', '--source-root', path.join(baseDir, grfRunRel), '--deliverables-file', overrideFile, '--final-builds-file', goodBuildFile, '--write'], { encoding: 'utf8', cwd: baseDir })
   assert.equal(writeRes.status, 0, 'override republish must succeed: ' + writeRes.stderr)
   const finalTree = (await walk(grfOutputs)).sort()
   assert.deepEqual(finalTree, ['MANIFEST.json', 'GAV-99/report.md', 'final.pdf', 'sentinel-user-file.txt'].sort(), 'override shrinks the managed set and preserves user files: ' + JSON.stringify(finalTree))
@@ -1232,6 +1239,39 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
   assert.equal(finalMan.rebuildable, false)
   assert.deepEqual(finalMan.preservedExisting.map((item) => item.path).sort(), ['GAV-99/report.md', 'sentinel-user-file.txt'].sort())
   assert.ok(Buffer.from(await fs.readFile(path.join(grfOutputs, 'final.pdf'))).equals(finalPdf))
+
+  // A pending Linear close owns the installed manifest, including when the
+  // publisher died after recording intent but before cleaning its staging.
+  const statePath = path.join(baseDir, '.research-agent', 'projects', 'grf-proj', 'state.json')
+  const previousState = await fs.readFile(statePath, 'utf8')
+  const pendingState = JSON.parse(previousState)
+  const installedManifest = await fs.readFile(path.join(grfOutputs, 'MANIFEST.json'))
+  const candidateManifestDigest = sha256(installedManifest)
+  pendingState.project = { ...pendingState.project, completionAuthority: 'linear', linearProjectId: 'linear-grf-project' }
+  Object.assign(pendingState.nodes.integration, {
+    status: 'in_progress', projectionStatus: 'pending', completionId: sha256('pending completion'), completionManifestDigest: candidateManifestDigest,
+  })
+  const staging = path.join(baseDir, 'outputs', '.publish-tmp-' + core.digestOf('grf-proj'))
+  const transaction = { kind: 'publish-staging-marker', projectId: 'grf-proj', ownerId: 'grf-int', runId: 'grf-int' }
+  try {
+    await fs.writeFile(statePath, JSON.stringify(pendingState))
+    assert.equal((await runScript([])).code, 0, 'preview remains available while Linear confirmation is pending')
+    const completeStage = await runScript(['--write'])
+    assert.equal(completeStage.code, 1)
+    assert.match(completeStage.stderr, /Retry autoresearch_close_node for the same integration run/)
+    await write(staging, 'marker.json', JSON.stringify({ ...transaction, operation: 'publish-transaction', state: 'installing' }))
+    const journal = JSON.stringify({ ...transaction, commitsProjectState: true, candidateManifestDigest, snapshot: [], backups: [], installedNew: ['MANIFEST.json', 'final.pdf'] })
+    await write(staging, 'journal.json', journal)
+    const interrupted = await runScript(['--write'])
+    assert.equal(interrupted.code, 1)
+    assert.match(interrupted.stderr, /Retry autoresearch_close_node for the same integration run/)
+    assert.deepEqual(await fs.readFile(path.join(grfOutputs, 'MANIFEST.json')), installedManifest)
+    assert.deepEqual(await fs.readFile(path.join(grfOutputs, 'final.pdf')), Buffer.from(finalPdf))
+    assert.equal(await fs.readFile(path.join(staging, 'journal.json'), 'utf8'), journal)
+  } finally {
+    await fs.writeFile(statePath, previousState)
+    await fs.rm(staging, { recursive: true, force: true })
+  }
 }
 
 // ── S8. .tex deliverable on the format-correct path: never a PDF mismatch ─
@@ -1267,8 +1307,8 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
     },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: runRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(runRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   const tree = (await walk(path.join(baseDir, 'outputs', 'tex-path-proj'))).sort()
   assert.deepEqual(tree, ['MANIFEST.json', 'final.tex', 'sec.tex'].sort(), 'the .tex master publishes with its source-support closure: ' + JSON.stringify(tree))
@@ -1314,8 +1354,8 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
   })
   await write(path.join(baseDir, runRel), 'custom.sty', latin1Sty)
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: runRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(runRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   const published = await fs.readFile(path.join(baseDir, 'outputs', 'bin-proj', 'custom.sty'))
   assert.ok(Buffer.from(published).equals(latin1Sty), 'the non-UTF8 file publishes byte-identically')
@@ -1357,8 +1397,8 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
     },
   })
   const mount = makeMount(baseDir)
-  const finalize = mount.registered.get('autoresearch_finalize_run')
-  const result = await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
+  const finalize = mount.registered.get('autoresearch_close_node')
+  const result = await finalize.execute(await closeArgs(intRunRel), mount.exec)
   assert.equal(result.projectPublish.ok, true, JSON.stringify(result.projectPublish.errors))
   assert.ok(result.projectPublish.warnings.some((warning) => warning.includes('published once')), 'a same-hash alias collapses with a named warning: ' + JSON.stringify(result.projectPublish.warnings))
   const man = JSON.parse(await fs.readFile(path.join(baseDir, 'outputs', 'alias-proj', 'MANIFEST.json'), 'utf8'))
@@ -1366,14 +1406,12 @@ async function makeFailProject({ projectId, deliverables, extraFiles = {}, occup
 
   // Different content for the same destination: the collision is explicit.
   await write(path.join(baseDir, '.research-agent', 'runs', 'ALIAS-B', '2026-01-01T00-00-00-node-b'), 'shared.tex', 'Different bytes now.\n')
-  let collision = null
-  try {
-    await finalize.execute({ runDir: intRunRel, baseDir }, mount.exec)
-  } catch (error) { collision = error }
-  assert.ok(collision, 'a different-hash collision must fail the finalize')
-  assert.match(String(collision.message), /conflicting declared deliverable shared\.tex/)
-  assert.match(String(collision.message), /node-a/, 'both collision paths are named: ' + String(collision.message))
-  assert.match(String(collision.message), /node-b/, 'both collision paths are named: ' + String(collision.message))
+  const collision = await mount.registered.get('autoresearch_publish_preflight').execute(await closeArgs(intRunRel), mount.exec)
+  assert.equal(collision.ok, false)
+  const details = JSON.stringify(collision.violations)
+  assert.match(details, /conflicting declared deliverable shared\.tex/)
+  assert.match(details, /node-a/, 'both collision paths are named: ' + details)
+  assert.match(details, /node-b/, 'both collision paths are named: ' + details)
 }
 
 await fs.rm(baseDir, { recursive: true, force: true })

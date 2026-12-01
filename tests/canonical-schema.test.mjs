@@ -15,7 +15,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { plan as canonicalPlan, node as canonicalNode, criterion, projectState } from './helpers/canonical-fixtures.mjs'
 import { core } from './helpers/canonical-fixtures.mjs'
-import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
+import { findDshAnchor } from './helpers/dsh-anchor.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-manifest.json'), 'utf8'))
@@ -297,7 +297,7 @@ assert.equal(core.detectLegacyShape(validCanonical), null, 'canonical plans have
   // Every generated parameter schema must be inside the schema subset the
   // RUNNING harness enforces. This is the check the registration path never
   // performed, which is how six schemas shipped outside the subset.
-  const { modules } = findRc2Anchor()
+  const { modules } = findDshAnchor()
   const { assertSupportedJsonSchema } = await import(pathToFileURL(path.join(modules, 'dsh-tools', 'lib', 'index.js')).href)
   const unsupported = []
   for (const [name, schema] of Object.entries(generatedSchemas)) {

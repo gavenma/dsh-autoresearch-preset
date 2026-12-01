@@ -3,13 +3,11 @@ import { fetchDirect, normalizeConfig } from './fetch-source.mjs'
 // OPTIONAL fallback provider: registers the anonymous HTTP(S)+PDF fetcher on the
 // host `web` service.
 //
-// This row is deliberately NOT mounted by `agent.cordis.yml`: the base bundle
-// pins `fetchProvider: http`, so the host already answers every fetch, and DSH
-// 0.2.x resolves a CONFIGURED provider id before cardinality. Mounting this row
-// therefore registers a provider that is never selected — inert, not an error
-// (`WEB_PROVIDER_AMBIGUOUS` is the no-selection case: two usable providers and
-// nothing configured). Mount it only on a deployment whose host mounts no
-// fetch provider at all.
+// This row is deliberately NOT mounted by `agent.cordis.yml`: the host owns
+// provider selection and normally mounts a fetch provider already. Mount it
+// only on a deployment whose host mounts no fetch provider at all. Because the
+// provider registry is process-scoped, a registration that races an existing
+// one is treated as reuse rather than a mount failure.
 //
 // The transport and PDF extraction live in `./fetch-source.mjs`, shared with the
 // standard-first coordinator path, so this file holds only the provider shape.
@@ -44,7 +42,6 @@ export function apply(ctx, config = {}) {
   if (!web) throw new Error('web service is required')
   // A preset can mount beside an already-mounted provider; the registry is
   // process-scoped, so reuse the installed one instead of failing the mount.
-  if (web.fetchProviders instanceof Map && web.fetchProviders.has('research-http-pdf')) return
   try {
     web.registerFetchProvider(new ResearchFetchProvider(resolved))
   } catch (error) {

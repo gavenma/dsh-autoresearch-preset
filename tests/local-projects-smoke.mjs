@@ -27,12 +27,19 @@ const fops = {
 }
 const subprocess = {
   async resolveExecutable(name) { return name },
-  spawn({ argv, cwd }) {
+  spawn({ argv, cwd, stdio }) {
     const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, SOURCE_DATE_EPOCH: '1767225600', TZ: 'UTC' } })
     const stdout = []; const stderr = []
-    child.stdout.on('data', (chunk) => stdout.push(chunk)); child.stderr.on('data', (chunk) => stderr.push(chunk))
+    const pipedStdout = stdio?.stdout === 'pipe'
+    if (!pipedStdout) child.stdout.on('data', (chunk) => stdout.push(chunk))
+    child.stderr.on('data', (chunk) => stderr.push(chunk))
     return {
-      done: new Promise((resolve) => child.on('close', (code) => resolve({ exitCode: code ?? 1 }))),
+      stdin: child.stdin,
+      stdout: pipedStdout ? child.stdout : undefined,
+      done: new Promise((resolve, reject) => {
+        child.once('error', reject)
+        child.once('close', (code) => resolve({ exitCode: code ?? 1 }))
+      }),
       collected: {
         stdout: { readFrom: async () => ({ text: Buffer.concat(stdout).toString('utf8') }) },
         stderr: { readFrom: async () => ({ text: Buffer.concat(stderr).toString('utf8') }) },
@@ -100,7 +107,7 @@ try {
     await fs.writeFile(path.join(projectDir, 'state.json'), JSON.stringify({
       kind: 'project-state', projectId, marker: 'autoresearch-project:' + projectId,
       createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
-      project: { linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
+      project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' }, integrationRevision: 1,
       nodes: {}, commentCursors: {}, integration: { epoch: 1, inputDigest: null, lastKnownGood: null, feedback: [] }, lastError: '',
     }, null, 2) + '\n')
     const registered = new Map()
@@ -108,7 +115,15 @@ try {
       get(name) {
         if (name === 'fs') return {
           async resolve(target) { return path.isAbsolute(target) ? target : path.resolve(work, target) },
-          async stat(target) { try { await fs.access(target); return { version: 1 } } catch { return undefined } },
+          async stat(target) {
+            try { return { version: (await fs.stat(target, { bigint: true })).mtimeNs.toString() } } catch { return undefined }
+          },
+          async lstat(target) {
+            try {
+              const info = await fs.lstat(target)
+              return { type: info.isSymbolicLink() ? 'symlink' : info.isDirectory() ? 'directory' : 'file' }
+            } catch { return undefined }
+          },
           ...fops,
         }
         if (name === 'subprocess') return subprocess
@@ -126,12 +141,15 @@ try {
     // The journal merges to done at finalize; a non-integration node
     // finalizes with no visible output.
     const sourceFinal = await invoke('autoresearch_finalize_run', { runDir: sourceRun.runDir, baseDir: work })
-    assert.equal(sourceFinal.journalSync.action, 'merged', JSON.stringify(sourceFinal.journalSync))
+    assert.equal(sourceFinal.journalSync.ok, true, JSON.stringify(sourceFinal.journalSync))
     const intRun = await invoke('autoresearch_init_run', { projectId, nodeId: 'integration', issueId: 'SMOKE-INT', issueTitle: 'Assembly run', sourceType: 'local' })
     assert.ok(intRun.runDir, 'init_run returns the run directory')
     await fs.writeFile(path.join(work, intRun.runDir, 'report.md'), '# Report\n\nAssembled from the evidence run.\n')
     const intAccept = await invoke('autoresearch_record_acceptance', { runDir: intRun.runDir, criteria: [{ id: 'INT-01', result: 'PASS' }] })
     assert.equal(intAccept.ok, true, JSON.stringify(intAccept.error))
+    const preflight = await invoke('autoresearch_integration_preflight', { projectId })
+    assert.equal(preflight.ok, true, JSON.stringify(preflight))
+    assert.match(preflight.inputDigest, /^[0-9a-f]{64}$/)
     const finalized = await invoke('autoresearch_finalize_run', { runDir: intRun.runDir, baseDir: work })
     assert.equal(finalized.projectPublish.ok, true, JSON.stringify(finalized.projectPublish.errors))
     assert.equal(await fops.exists(path.join(work, 'outputs', projectId, 'report.md')), true, 'the multi-node smoke publishes the declared deliverable')

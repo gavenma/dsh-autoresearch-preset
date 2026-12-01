@@ -403,10 +403,10 @@ const exec = { agent: { session: { header: { cwd: baseDir, delegationDepth: 0 } 
   assert.equal(deep.files.length, 2, 'depth must be bounded')
   assert.ok(deep.unresolved.length >= 1, 'targets beyond depth must be reported unresolved')
 
-  // Nested imports resolve relative to the including file and cannot escape
-  // the run root through traversal.
+  // Ordinary TeX input paths resolve from the compiler working directory,
+  // including when the referring source lives in a subdirectory.
   await fs.mkdir(join('sections'))
-  await fs.writeFile(join('sections/main.tex'), '\\input{child}\n')
+  await fs.writeFile(join('sections/main.tex'), '\\input{sections/child}\n')
   await fs.writeFile(join('sections/child.tex'), 'nested leaf\n')
   const nested = await lib.helpers.resolveTexInputs(svc, dir, 'sections/main.tex')
   assert.deepEqual(nested.files.map((f) => f.relPath), ['sections/child.tex'])
@@ -485,6 +485,9 @@ const plan = canonicalPlan({
   ],
 })
 await fs.writeFile(path.join(projectDir, 'plan.json'), JSON.stringify(plan, null, 2) + '\n')
+const state = lib.projectstate.emptyState(plan, 'local')
+state.nodes.lit.status = state.nodes.notes.status = 'done'
+await fs.writeFile(path.join(projectDir, 'state.json'), JSON.stringify(state, null, 2) + '\n')
 
 const initRun = registered.get('autoresearch_init_run')
 const recordAcceptance = registered.get('autoresearch_record_acceptance')
@@ -500,6 +503,12 @@ assert.equal(assemblyContractFile.contract.outputContract.texMode, 'standalone',
 const assemblyRunDir = assemblyInit.runDir
 
 // ── 8b. record_acceptance with output.tex missing → recipe (SOD #1) ──────
+{
+  const filename = path.join(projectDir, 'state.json')
+  const journal = JSON.parse(await fs.readFile(filename, 'utf8'))
+  journal.nodes.lit.status = 'todo'
+  await fs.writeFile(filename, JSON.stringify(journal))
+}
 const litInit = await initRun.execute({ projectId: 'tex-acc', nodeId: 'lit', issueId: 'tex-acc-lit', issueTitle: 'Lit run', sourceType: 'local' }, exec)
 const litRunDirAbs = path.join(baseDir, litInit.runDir)
 await fs.mkdir(path.join(litRunDirAbs, 'pass_01'), { recursive: true })
@@ -548,7 +557,7 @@ assert.ok(guardRecord.errors[0].includes('fragment'), JSON.stringify(guardRecord
   assert.ok(result.receipt.derivedDeclared.packages.includes('amsmath'), JSON.stringify(result.receipt.derivedDeclared))
   assert.ok(result.receipt.derivedDeclared.macros.includes('R'), JSON.stringify(result.receipt.derivedDeclared))
   assert.deepEqual(result.receipt.warnings, [], 'an empty contract declared list records the derived list once and emits no per-item drift noise (issue §10.2)')
-  assert.deepEqual(result.receipt.finalBuild, null, 'the node run has no coordinator final.tex/final.pdf to bind')
+  assert.deepEqual(result.receipt.finalBuilds, [], 'the node run has no published TeX build to bind')
   assert.ok(result.receipt.verificationBuild, 'the acceptance tool records its own scratch build separately')
   assert.equal(result.receipt.verificationBuild.exitCode, 0)
   assert.equal(result.receipt.verificationBuild.pdfHash, result.receipt.tex.pdfHash, 'verificationBuild binds the tool build output')
@@ -559,6 +568,12 @@ assert.ok(guardRecord.errors[0].includes('fragment'), JSON.stringify(guardRecord
 
 // ── 8f. record_acceptance success: markdown node (no TeX) ────────────────
 {
+  {
+    const filename = path.join(projectDir, 'state.json')
+    const journal = JSON.parse(await fs.readFile(filename, 'utf8'))
+    journal.nodes.notes.status = 'todo'
+    await fs.writeFile(filename, JSON.stringify(journal))
+  }
   const notesInit = await initRun.execute({ projectId: 'tex-acc', nodeId: 'notes', issueId: 'tex-acc-notes', issueTitle: 'Notes run', sourceType: 'local' }, exec)
   await fs.writeFile(path.join(baseDir, notesInit.runDir, 'final.md'), '# Notes\n\nSome notes.\n')
   const result = await recordAcceptance.execute({ runDir: notesInit.runDir, criteria: [{ id: 'NOT-01', result: 'PASS' }] }, exec)

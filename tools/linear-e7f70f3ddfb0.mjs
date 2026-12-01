@@ -1,5 +1,5 @@
-// AUTO-GENERATED Linear entry, generation f295a8687206. Source: src/linear.mjs.
-import * as autoresearchCore from "./autoresearch-core-f295a8687206.mjs"
+// AUTO-GENERATED Linear entry, generation e7f70f3ddfb0. Source: src/linear.mjs.
+import * as autoresearchCore from "./autoresearch-core-e7f70f3ddfb0.mjs"
 import * as harnessAdapters from './harness-adapters.mjs'
 // ── lib/pathutil.js ──
 'use strict'
@@ -459,6 +459,9 @@ function makeLinearCore(util) {
         }
       }
       case 'listComments':
+        if (!Array.isArray(data.issue?.comments?.nodes) || typeof data.issue.comments.pageInfo?.hasNextPage !== 'boolean') {
+          return { ok: false, error: 'Linear returned an incomplete issue comment page.' }
+        }
         return {
           ok: true,
           comments: (data.issue?.comments?.nodes ?? []).map((comment) => ({
@@ -747,11 +750,11 @@ function makeLinearCore(util) {
   }
 
   core.markProjectionConfirmed = async function (fops, baseDir, projectId, record, receipt = null) {
-    if (record?.operation !== 'node.project' || !record.nodeId) return { ok: true, skipped: true }
+    if (record?.operation !== 'node.project' || !record.nodeId || record.payload?.status === 'done') return { ok: true, skipped: true }
     const statePath = pathutil.join(baseDir, '.research-agent', 'projects', projectId, 'state.json')
     const state = await fops.readJson(statePath)
     const entry = state?.nodes?.[record.nodeId]
-    if (!entry || entry.projectionStatus !== 'pending' || entry.linearProjection?.status !== record.payload?.status) return { ok: true, skipped: true, reason: 'projection superseded or absent' }
+    if (state?.project?.completionAuthority !== 'linear' || entry?.completionId || !entry || entry.projectionStatus !== 'pending' || entry.linearProjection?.status !== record.payload?.status) return { ok: true, skipped: true, reason: 'projection superseded or absent' }
     const stat = typeof fops.statInfo === 'function' ? await fops.statInfo(statePath) : null
     if (!stat?.version) return { ok: false, skipped: true, reason: 'state acknowledgement requires versioned CAS support' }
     const confirmedAt = new Date().toISOString()
@@ -833,10 +836,12 @@ function makeLinearCore(util) {
       pages += 1
       const page = await core.execute('listComments', { id: issueId, first, ...(after ? { after } : {}) }, transport)
       comments.push(...(page.comments ?? []))
-      if (!page.pageInfo?.hasNextPage || !page.pageInfo?.endCursor || pages >= maxPages) break
+      if (page.error || !Array.isArray(page.comments)) throw new Error(page.error ?? 'Linear returned no comment page.')
+      if (!page.pageInfo?.hasNextPage) return { ok: true, issueId, comments, pages, truncated: false }
+      if (pages >= maxPages || !page.pageInfo.endCursor || page.pageInfo.endCursor === after) break
       after = page.pageInfo.endCursor
     }
-    return { ok: true, issueId, comments, pages, truncated: pages >= maxPages }
+    return { ok: true, issueId, comments, pages, truncated: true }
   }
 
   core.listIssueRelations = async function (issueId, transport, opts = {}) {
@@ -1236,8 +1241,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = makeLinear
 // block projection (plan §4.5), idempotent revision-request comments, and the
 // runtime build probe.
 
-export const EMBEDDED_GENERATION = 'f295a8687206'
-export const EMBEDDED_BUILD_ID = '0e4b5b5e6460378bcfbdf799641982ea91a9e9995e2c32bf5547ce67877a1646'
+export const EMBEDDED_GENERATION = 'e7f70f3ddfb0'
+export const EMBEDDED_BUILD_ID = 'ce3ad017f399198cd775b0bc5b23a9e2319551d96891d860607a2bb2c4254acd'
 
 const LINEAR_HELPER_PATH = decodeURIComponent(new URL('./linear-client.mjs', import.meta.url).pathname)
 const MANIFEST_PATH = decodeURIComponent(new URL('./build-manifest.json', import.meta.url).pathname)
@@ -1729,7 +1734,8 @@ const LINEAR_PLUGIN = {
 
     tool('linear_project_node', 'Coordinator-only: project one focused node lifecycle state and causal hold to Linear through the local WAL/outbox.', null, async (args, exec) => {
       assertCoordinator(exec)
-      if (!['todo', 'in_progress', 'done', 'blocked', 'retry'].includes(args.status)) throw new Error('unsupported node projection status: ' + args.status)
+      if (args.status === 'done') throw new Error('Use autoresearch_close_node to complete a research node.')
+      if (!['todo', 'in_progress', 'blocked', 'retry'].includes(args.status)) throw new Error('unsupported node projection status: ' + args.status)
       const baseDir = baseDirOf(exec, args)
       const fops = makeFops(baseDir, exec)
       if (!fops) throw new Error('fs service unavailable; cannot persist Linear WAL')
@@ -1831,6 +1837,10 @@ const LINEAR_PLUGIN = {
         // inflight records are retryable: a hard crash between the attempt
         // write and the catch must not strand the mutation forever.
         if (!['pending', 'retry', 'inflight'].includes(record.status)) continue
+        if (record.operation === 'node.project' && record.payload?.status === 'done') {
+          results.push({ mutationKey: record.mutationKey, status: 'blocked', error: 'Use autoresearch_close_node to retry a completion.' })
+          continue
+        }
         const recordPath = pathutil.join(linearCore.syncRoot(baseDir, args.projectId), 'outbox', record.mutationKey + '.json')
         let attempted = null
         try {
@@ -2103,11 +2113,15 @@ const LINEAR_PLUGIN = {
       assertCoordinator(exec)
       if (typeof args.idempotencyMarker === 'string' && args.idempotencyMarker.trim()) {
         const existing = await linearCore.listComments(issueId, (request) => transport(request, exec, baseDir), { maxPages: 20 })
-        const hit = (existing.comments ?? []).find((comment) => String(comment.body ?? '').includes(args.idempotencyMarker))
+        if (args.beforeWrite && (existing.error || existing.truncated)) throw new Error('Cannot verify existing Linear comments before projection.')
+        const hit = (existing.comments ?? []).find((comment) => args.beforeWrite
+          ? String(comment.body ?? '').split(/\r?\n/).some(line => line === args.idempotencyMarker || line === 'Marker: ' + args.idempotencyMarker)
+          : String(comment.body ?? '').includes(args.idempotencyMarker))
         if (hit) {
           return { ok: true, skipped: true, commentId: hit.id, reason: 'an idempotent comment with the marker already exists' }
         }
       }
+      if (args.beforeWrite) await args.beforeWrite()
       const result = await executeLinear('createComment', { id: issueId, body: args.body }, exec, baseDir)
       return { ok: true, ...result, skipped: false }
     }
@@ -2201,6 +2215,7 @@ const LINEAR_PLUGIN = {
       const specBlock = autoresearchCore.parseSpecBlock(description)
       const nodeId = String(args.nodeId ?? '').trim() || (contextBlock.ok ? contextBlock.state.nodeId : '') || (specBlock?.nodeId ?? '')
       const comments = await linearCore.listComments(issueId, (request) => transport(request, exec, baseDir), { maxPages: 20 })
+      if (!comments.ok || comments.truncated) return linearUnavailable('Cannot verify the full Linear comment history for this node.')
       const relations = await linearCore.listIssueRelations(issueId, (request) => transport(request, exec, baseDir), { maxPages: 10 })
       const fops = makeFops(baseDir, exec)
       const evidenceStatus = contextBlock.ok ? await checkEvidenceRefs(fops, baseDir, contextBlock.state.evidenceRefs) : []
@@ -2225,8 +2240,8 @@ const LINEAR_PLUGIN = {
         evidenceStatus,
         drift,
       })
-      const result = { ...composed, nodeIdMismatch, issue: { id: snapshot.id, identifier: snapshot.identifier ?? '', title: snapshot.title ?? '', url: snapshot.url ?? '', state: snapshot.state?.name ?? snapshot.state?.id ?? '' } }
-      if (args.projectId && nodeId && fops) {
+      const result = { ...composed, nodeIdMismatch, issue: { id: snapshot.id, identifier: snapshot.identifier ?? '', title: snapshot.title ?? '', url: snapshot.url ?? '', state: snapshot.state?.name ?? snapshot.state?.id ?? '', stateType: snapshot.state?.type ?? null, projectId: snapshot.project?.id ?? null } }
+      if (args.reconcileRecoveryCache !== false && args.projectId && nodeId && fops) {
         const cache = await linearCore.readRecoveryCache(fops, baseDir, String(args.projectId), nodeId)
         if (cache && cache.status === 'pending') {
           // Reconcile the pending intent against what is actually live, here on the
@@ -2311,6 +2326,19 @@ const LINEAR_PLUGIN = {
       const contextDigest = autoresearchCore.contextBlockDigest(state)
       const newState = { ...state, lastVerified: { at: new Date().toISOString(), contextDigest } }
       const newDescription = linearCore.buildContextDescription(currentDescription, newState)
+      if (args.beforeWrite) {
+        // The completion journal already owns this intent, including the
+        // expected target digest. Generic outbox replay must never outlive it.
+        await args.beforeWrite()
+        const remote = await linearCore.updateIssueDescription(issueId, newDescription, (request) => transport(request, exec, baseDir))
+        if (!linearCore.mutationSucceeded('node.context.update', remote)) throw new Error('Linear context mutation failed.')
+        const confirmed = await requireIssueSnapshot(exec, baseDir, issueId)
+        const parsed = autoresearchCore.parseContextBlock(String(confirmed.description ?? ''))
+        if (!parsed.ok || autoresearchCore.contextBlockDigest(parsed.state) !== contextDigest) {
+          throw new Error('Linear context read-back did not confirm the targeted digest.')
+        }
+        return { ok: true, issueId, nodeId, contextDigest }
+      }
       // 6. Crash-safe intent.
       await linearCore.writeRecoveryCache(fops, baseDir, projectId, nodeId, { issueId, expectedContextDigest: liveDigest, contextDigest, description: newDescription, state: newState })
       // 7. WAL event + outbox record + attempt. The expected PRIOR digest is
@@ -2365,6 +2393,10 @@ const LINEAR_PLUGIN = {
       if (!issueId || !projectId || !nodeId) throw new Error('issueId, projectId, and nodeId are required')
       const event = autoresearchCore.makeEvidenceEvent({ projectId, nodeId, type: args.type, summary: args.summary, evidence: args.evidence, completes: args.completes, finding: args.finding, source: args.source, requiredChange: args.requiredChange, at: args.at })
       const comment = autoresearchCore.renderEvidenceComment(event)
+      if (args.beforeWrite) {
+        const posted = await createCommentOperation({ exec, baseDir, issueId, body: comment.body, idempotencyMarker: comment.marker, beforeWrite: args.beforeWrite })
+        return { ...posted, ok: posted?.ok && posted.success !== false, event: { digest: event.digest, type: event.type }, marker: comment.marker }
+      }
       const fops = makeFops(baseDir, exec)
       if (!fops) throw new Error('fs service unavailable; cannot persist Linear WAL')
       const payload = { issueId, body: comment.body, idempotencyMarker: comment.marker }
@@ -2402,12 +2434,21 @@ const LINEAR_PLUGIN = {
 
     // Shared operation body: the tool registration below and the
     // autoresearchLinear facet service call this ONE implementation.
-    async function updateIssueStateOperation({ exec, baseDir, issueId, stateId, stateName, resolveByName }) {
+    async function updateIssueStateOperation({ exec, baseDir, issueId, stateId, stateName, resolveByName, requireCompleted, beforeWrite }) {
       assertCoordinator(exec)
       const targetStateId = resolveByName
-        ? await resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName)
+        ? await resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName, requireCompleted)
         : stateId
-      return await executeLinear('updateIssue', { id: issueId, stateId: targetStateId }, exec, baseDir)
+      if (!requireCompleted) return await executeLinear('updateIssue', { id: issueId, stateId: targetStateId }, exec, baseDir)
+      const before = await requireIssueSnapshot(exec, baseDir, issueId)
+      if (before.state?.id !== targetStateId) {
+        if (beforeWrite) await beforeWrite()
+        const updated = await executeLinear('updateIssue', { id: issueId, stateId: targetStateId }, exec, baseDir)
+        if (!updated?.ok || updated.success === false) return updated
+      }
+      const after = await requireIssueSnapshot(exec, baseDir, issueId)
+      if (after.state?.id !== targetStateId || after.state?.type !== 'completed') throw new Error('Linear issue state could not be confirmed by read-back.')
+      return { ok: true, state: after.state.name }
     }
 
     tool('linear_update_issue', "Update a Linear issue's state (stateId from linear_workspace_metadata).", null, async (args, exec) => {
@@ -2481,8 +2522,9 @@ const LINEAR_PLUGIN = {
     // explicit-stateId contract; only the facet resolves names, because
     // close_node's default is the semantic "Done" state rather than an id the
     // coordinator had to hand-carry.
-    async function resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName) {
-      if (typeof stateId === 'string' && stateId.trim()) return stateId.trim()
+    async function resolveIssueStateIdByName(exec, baseDir, issueId, stateId, stateName, requireCompleted) {
+      const explicit = typeof stateId === 'string' ? stateId.trim() : ''
+      if (explicit && !requireCompleted) return explicit
       const wanted = typeof stateName === 'string' && stateName.trim() ? stateName.trim() : 'Done'
       const remote = await executeLinear('getIssue', { id: issueId }, exec, baseDir)
       if (remote && typeof remote === 'object' && remote.error) throw new Error(remote.error)
@@ -2494,11 +2536,12 @@ const LINEAR_PLUGIN = {
       const teamId = snapshot.team?.id ?? ''
       const teams = (Array.isArray(metadata.teams) ? metadata.teams : []).filter((team) => !teamId || team.id === teamId)
       const candidates = teams.flatMap((team) => (Array.isArray(team.states) ? team.states : []).map((state) => ({ ...state, teamId: team.id })))
+        .filter((state) => !requireCompleted || (teamId && String(state.type ?? '').toLowerCase() === 'completed'))
       const wantedLower = wanted.toLowerCase()
-      let matches = candidates.filter((state) => String(state.name ?? '').toLowerCase() === wantedLower)
+      let matches = candidates.filter((state) => explicit ? state.id === explicit : String(state.name ?? '').toLowerCase() === wantedLower)
       // "Done" is the semantic completed state; a workspace that names it
       // "Completed" must still resolve instead of failing a close on wording.
-      if (matches.length === 0 && (wantedLower === 'done' || wantedLower === 'completed')) {
+      if (!explicit && matches.length === 0 && (wantedLower === 'done' || wantedLower === 'completed')) {
         matches = candidates.filter((state) => String(state.type ?? '').toLowerCase() === 'completed')
       }
       const unique = [...new Map(matches.map((state) => [state.id, state])).values()]

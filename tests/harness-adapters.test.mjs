@@ -17,7 +17,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { findRc2Anchor } from './helpers/rc2-anchor.mjs'
+import { findDshAnchor } from './helpers/dsh-anchor.mjs'
 import * as adapters from '../src/harness-adapters.mjs'
 
 // ── 1. policy resolution: the session is what selects the boundary ─────────
@@ -100,7 +100,7 @@ import * as adapters from '../src/harness-adapters.mjs'
 
 // ── 4. real RC2 enforcement: the same command, two policies ────────────────
 {
-  const { anchor, version, modules } = findRc2Anchor()
+  const { anchor, version, modules } = findDshAnchor()
   assert.match(version, /^0\.2\./)
   const { Context } = await import(pathToFileURL(path.join(modules, 'cordis', 'lib', 'index.js')).href)
   const { LocalSandboxProvider } = await import(pathToFileURL(path.join(modules, 'dsh-sandbox-local', 'lib', 'index.js')).href)

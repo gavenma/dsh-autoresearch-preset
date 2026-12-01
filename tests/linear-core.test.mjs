@@ -118,7 +118,7 @@ await syncFops.writeJson(statePath, { kind: 'project-state',
   marker: core.projectMarker('p1'),
   createdAt: '2026-09-14T00:00:00.000Z',
   updatedAt: '2026-09-14T00:00:00.000Z',
-  project: { linearProjectId: '', url: '', createdAt: '' },
+  project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
   integrationRevision: 1,
   nodes: { n1: { status: 'done', issueId: '', identifier: '', url: '', linearState: '', runDir: '', runStatus: '', currentStep: '', currentPass: null, hasFinal: false, finalCommentId: '', receipts: [], causalHolds: [], nodeRevision: 1, leaseId: '', failureReason: '', contextDigest: null, contextDigestAt: null, linearProjection: { projectId: 'p1', nodeId: 'n1', status: 'done', blockedBy: [], reason: '', updatedAt: '2026-09-14T00:00:00.000Z' }, projectionStatus: 'pending', updatedAt: '' } },
   commentCursors: {},
@@ -131,7 +131,7 @@ await syncFops.writeJson(statePath, { kind: 'project-state',
 const nodeEvent = linear.makeSyncEvent({ projectId: 'p1', nodeId: 'n1', operation: 'node.project', payload: { issueId: 'I1', stateId: 'S1', status: 'done' } })
 const nodeRecord = linear.makeOutboxRecord({ event: nodeEvent, mutation: { operation: 'node.project', payload: nodeEvent.payload } })
 assert.equal((await linear.markProjectionConfirmed(syncFops, syncDir, 'p1', nodeRecord, { remoteId: 'I1' })).ok, true)
-assert.equal((await syncFops.readJson(statePath)).nodes.n1.projectionStatus, 'confirmed')
+assert.equal((await syncFops.readJson(statePath)).nodes.n1.projectionStatus, 'pending', 'generic ACK cannot authorize Done')
 await fs.rm(syncDir, { recursive: true, force: true })
 
 const requests = []

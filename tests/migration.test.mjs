@@ -135,7 +135,7 @@ try {
     marker: 'autoresearch-project:mig-v1',
     createdAt: NOW,
     updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
     integrationRevision: 1,
     nodes: { core: { status: 'in-progress', runDir: '.research-agent/runs/mig-v1/core-1' } },
     commentCursors: {},
@@ -190,7 +190,7 @@ try {
     marker: 'autoresearch-project:mig-v2x',
     createdAt: NOW,
     updatedAt: NOW,
-    project: { linearProjectId: '', url: '', createdAt: '' },
+    project: { completionAuthority: 'local', linearProjectId: '', url: '', createdAt: '' },
     integrationRevision: 1,
     nodes: { integration: { status: 'done', runDir: '.research-agent/runs/mig-v2x/integration-1' } },
     commentCursors: {},
@@ -215,6 +215,69 @@ try {
   assert.deepEqual(v2xApplied.projectContract.deliverables, ['final.md'], 'explicit legacy deliverables carried through')
   assert.equal(v2xApplied.projectContract.wordBudget, 900, 'legacy finalWordBudget lifted into the contract')
   assert.ok(!('exposurePolicyVersion' in v2xApplied.projectContract), 'exposurePolicyVersion removed by the cut')
+
+  // Canonical plans still need a safe cutover for old acceptance receipts.
+  const oldAcceptancePath = path.join(v2xRunDir, 'acceptance.json')
+  const oldAcceptance = { ...JSON.parse(await fs.readFile(oldAcceptancePath, 'utf8')), verificationBuild: null, artifactClassification: null, tex: null, derivedDeclared: null }
+  const oldBytes = JSON.stringify(oldAcceptance) + '\n'
+  const wrongNodeBytes = JSON.stringify({ ...oldAcceptance, nodeId: 'other-node' }) + '\n'
+  await fs.writeFile(oldAcceptancePath, wrongNodeBytes)
+  run = runMigrator('--workspace', ws, '--project', 'mig-v2x', '--apply')
+  assert.equal(run.code, 1)
+  assert.match(run.stderr, /does not belong to this project node/)
+  assert.equal(await fs.readFile(oldAcceptancePath, 'utf8'), wrongNodeBytes)
+  const canonicalStatePath = '.research-agent/projects/mig-v2x/state.json'
+  const canonicalState = await readJson(ws, canonicalStatePath)
+  canonicalState.nodes.integration.leaseId = 'retained-completion-lease'
+  await writeJson(ws, canonicalStatePath, canonicalState)
+  await fs.writeFile(oldAcceptancePath, oldBytes)
+  run = runMigrator('--workspace', ws, '--project', 'mig-v2x')
+  assert.equal(run.code, 0, run.stderr)
+  assert.match(run.stdout, /would archive/)
+  assert.equal(await fs.readFile(oldAcceptancePath, 'utf8'), oldBytes)
+  const stateBytes = await fs.readFile(path.join(ws, '.research-agent/projects/mig-v2x/state.json'), 'utf8')
+  run = runMigrator('--workspace', ws, '--project', 'mig-v2x', '--apply')
+  assert.equal(run.code, 0, run.stderr)
+  assert.match(run.stdout, /Reopen with the normal triage workflow/)
+  await assert.rejects(fs.access(oldAcceptancePath), { code: 'ENOENT' })
+  assert.equal(await fs.readFile(path.join(v2xRunDir, 'acceptance.pre-lineage.' + core.sha256Text(oldBytes) + '.json'), 'utf8'), oldBytes)
+  assert.equal(await fs.readFile(path.join(ws, '.research-agent/projects/mig-v2x/state.json'), 'utf8'), stateBytes)
+
+  // Offline authority pinning preserves journal evidence and its original bytes.
+  const journalPath = path.join(ws, canonicalStatePath)
+  const legacyJournal = structuredClone(canonicalState)
+  delete legacyJournal.project.completionAuthority
+  const command = ['--workspace', ws, '--project', 'mig-v2x']
+  await writeJson(ws, canonicalStatePath, legacyJournal)
+  run = runMigrator(...command)
+  assert.equal(run.code, 1)
+  assert.match(run.stderr, /requires explicit --completion-authority/)
+  run = runMigrator(...command, '--completion-authority', 'local', '--apply')
+  assert.equal(run.code, 0, run.stderr)
+  assert.deepEqual(await readJson(ws, canonicalStatePath), canonicalState)
+
+  legacyJournal.project.linearProjectId = 'linear-project'
+  legacyJournal.nodes.integration.issueId = 'linear-issue'
+  legacyJournal.nodes.integration.projectionStatus = 'pending'
+  await writeJson(ws, canonicalStatePath, legacyJournal)
+  const legacyBytes = await fs.readFile(journalPath)
+  run = runMigrator(...command, '--completion-authority', 'local', '--apply')
+  assert.equal(run.code, 1)
+  assert.match(run.stderr, /prevents --completion-authority local/)
+  run = runMigrator(...command)
+  assert.equal(run.code, 0, run.stderr)
+  assert.match(run.stdout, /Legacy Done remains unconfirmed for integration/)
+  assert.deepEqual(await fs.readFile(journalPath), legacyBytes)
+  run = runMigrator(...command, '--apply')
+  assert.equal(run.code, 0, run.stderr)
+  assert.deepEqual(await readJson(ws, canonicalStatePath), {
+    ...legacyJournal, project: { ...legacyJournal.project, completionAuthority: 'linear' },
+  })
+  const journalArchive = path.join(path.dirname(journalPath), 'state.pre-completion-authority.' + core.sha256Bytes(legacyBytes) + '.json')
+  assert.deepEqual(await fs.readFile(journalArchive), legacyBytes)
+  run = runMigrator(...command, '--completion-authority', 'local', '--apply')
+  assert.equal(run.code, 1)
+  assert.match(run.stderr, /Completion authority is already linear/)
 
   // ── 4. --apply refuses a proposal that does not validate ─────────────────
   await writeJson(ws, '.research-agent/projects/mig-incomplete/plan.json', {

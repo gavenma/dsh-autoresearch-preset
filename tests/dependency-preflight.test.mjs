@@ -1,11 +1,8 @@
 // Phase 2 (dependency preflight, gate 5) — one concise closed-shape report:
 //   - findings are exactly { severity, owner, blocked, missing, remediation };
-//   - web provider ambiguity is a named blocker when the deployment can be
-//     READ (each provider listed), never collapsed into a generic degraded
-//     result — ambiguity ≠ missing. On a DSH line that exposes no configured
-//     provider id (0.2.1 moved selection into volatile config), >1 usable
-//     providers is an honest `unverifiable` WARNING instead of a false
-//     blocker (the host seam still resolves its own selection);
+//   - web readiness is public-seam only: an empty inventory is a blocker, a
+//     readiness false is a scoped warning, and several registered providers are
+//     normal because the host owns selection (no ambiguity blocker);
 //   - a missing judge panel is a typed blocker that fails closed (no silent
 //     advisory downgrade at dispatch);
 //   - coordinator-only authorities and the deterministic footer are always
@@ -26,9 +23,24 @@ const FINDING_KEYS = ['blocked', 'missing', 'owner', 'remediation', 'severity']
 // ── controllable fakes ──────────────────────────────────────────────────────
 const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), 'autoresearch-preflight-'))
 const availableExes = new Set(['mkdir', 'rm', 'pdflatex', 'latexmk', 'pdftoppm'])
+// Public seam only: the preflight may read inventory and credential readiness,
+// never a private provider map or config.
 const web = {
-  searchProviders: new Map([['search-a', { id: 'search-a', available: () => true }]]),
-  fetchProviders: new Map([['fetch-a', { id: 'fetch-a', available: () => true }]]),
+  providers: { search: [{ id: 'search-a' }], fetch: [{ id: 'fetch-a' }] },
+  ready: { direct: true, routes: new Map([['prov', true]]), fetch: true },
+  listProviders() {
+    return {
+      search: this.providers.search.map((provider) => ({ ...provider })),
+      fetch: this.providers.fetch.map((provider) => ({ ...provider })),
+    }
+  },
+  // Unknown routes are ready: the fixture only pins the scopes it exercises.
+  async searchReady(provider) { return provider === undefined ? this.ready.direct : (this.ready.routes.get(provider) ?? true) },
+  async fetchReady() { return this.ready.fetch },
+}
+function resetWeb() {
+  web.providers = { search: [{ id: 'search-a' }], fetch: [{ id: 'fetch-a' }] }
+  web.ready = { direct: true, routes: new Map([['prov', true]]), fetch: true }
 }
 const fileService = {
   async resolve(target, options = {}) { return path.isAbsolute(target) ? target : path.resolve(options.cwd ?? baseDir, target) },
@@ -127,7 +139,7 @@ function assertClosedShape(result) {
   assert.match(routes[0].remediation, /3 node x role routes resolve/)
   const fetchLine = findingsFor(result, 'web-fetch provider')[0]
   assert.equal(fetchLine.severity, 'info')
-  assert.match(fetchLine.remediation, /exactly one usable web-fetch provider: fetch-a/)
+  assert.match(fetchLine.remediation, /1 fetch provider\(s\) registered \(fetch-a\) and readiness is true/)
   assert.equal(findingsFor(result, 'TeX tooling')[0].severity, 'info')
   assert.equal(findingsFor(result, 'PDF rasterizer')[0].severity, 'info')
   assert.equal(findingsFor(result, 'workspace scratch')[0].severity, 'info')
@@ -140,173 +152,109 @@ function assertClosedShape(result) {
   }
 }
 
-// ── 2. web-fetch ambiguity WITHOUT a configured id: a named blocker ─────────
+// ── 2. several registered providers are NORMAL (host owns selection) ────────
 {
-  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
-  // The REAL installed rc.5 service: the selection is a schemastery volatile on
-  // a public-ish `config` field reading `undefined` when nothing is selected.
-  // Readable-unset + two usable providers is a GENUINE, verifiable ambiguity.
-  web.config = {
-    searchProvider: { get: () => undefined },
-    fetchProvider: { get: () => undefined },
-  }
-  try {
-    const result = await preflight.execute(argsBase, exec)
-    assert.equal(result.blocked, true)
-    const ambiguous = findingsFor(result, 'web-fetch provider')
-    assert.equal(ambiguous.length, 1)
-    assert.equal(ambiguous[0].severity, 'blocker')
-    assert.equal(ambiguous[0].owner, 'workspace')
-    assert.equal(ambiguous[0].blocked, true)
-    assert.match(ambiguous[0].remediation, /fetch-a/)
-    assert.match(ambiguous[0].remediation, /fetch-b/)
-    assert.match(ambiguous[0].remediation, /select one explicitly/)
-    assert.match(ambiguous[0].remediation, /WEB_PROVIDER_AMBIGUOUS/)
-    assert.doesNotMatch(ambiguous[0].remediation, /degraded/)
-    // The same readable-unset selection is NOT reported as unverifiable.
-    assert.ok(!result.findings.some((finding) => /UNVERIFIABLE/.test(finding.remediation)))
-  } finally {
-    delete web.config
-    web.fetchProviders.delete('fetch-b')
-  }
-}
-
-// ── 2u. UNREADABLE selection shape + >1 providers: an honest WARNING ────────
-// If a future DSH line exposes neither the volatile config nor the legacy ids,
-// the preset must not fabricate an ambiguity blocker for a deployment the host
-// may have configured correctly; it reports that it cannot verify the choice.
-{
-  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
-  try {
-    const result = await preflight.execute(argsBase, exec)
-    assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
-    const unverifiable = findingsFor(result, 'web-fetch provider')
-    assert.equal(unverifiable.length, 1)
-    assert.equal(unverifiable[0].severity, 'warning')
-    assert.equal(unverifiable[0].blocked, false)
-    assert.match(unverifiable[0].remediation, /fetch-a/)
-    assert.match(unverifiable[0].remediation, /fetch-b/)
-    assert.match(unverifiable[0].remediation, /WEB_PROVIDER_SELECTION_UNVERIFIABLE/)
-    assert.match(unverifiable[0].remediation, /verify the web row config/i)
-    assert.doesNotMatch(unverifiable[0].remediation, /degraded/)
-  } finally {
-    web.fetchProviders.delete('fetch-b')
-  }
-}
-
-// ── 2a. a READABLE deployment with no selection and >1 providers is a blocker ─
-// The ambiguity report survives exactly where it can be verified: the config
-// shape is readable and it names nothing.
-{
-  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
-  web.config = { fetchProvider: { get: () => null }, searchProvider: { get: () => 'search-a' } }
-  // A readable shape whose selection is malformed (null, not a string) is still
-  // a readable deployment with no usable selection: blocker, not unverifiable.
-  try {
-    const result = await preflight.execute(argsBase, exec)
-    assert.equal(result.blocked, true)
-    const ambiguous = findingsFor(result, 'web-fetch provider')
-    assert.equal(ambiguous.length, 1)
-    assert.equal(ambiguous[0].severity, 'blocker')
-    assert.equal(ambiguous[0].owner, 'workspace')
-    assert.equal(ambiguous[0].blocked, true)
-    assert.match(ambiguous[0].remediation, /fetch-a/)
-    assert.match(ambiguous[0].remediation, /fetch-b/)
-    assert.match(ambiguous[0].remediation, /select one explicitly/)
-    assert.match(ambiguous[0].remediation, /WEB_PROVIDER_AMBIGUOUS/)
-    assert.doesNotMatch(ambiguous[0].remediation, /degraded/)
-  } finally {
-    delete web.config
-    web.fetchProviders.delete('fetch-b')
-  }
-}
-
-// ── 2a2. the DSH 0.2.1 volatile config shape resolves the configured provider ─
-// 0.2.1 removed the runtime `fetchProviderId` fields and made the selection a
-// schemastery volatile read by a private config field. The probe must read that
-// public volatile shape, not just the legacy field.
-{
-  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
-  web.config = { fetchProvider: { get: () => 'fetch-b' }, searchProvider: { get: () => 'search-a' } }
+  web.providers.fetch.push({ id: 'fetch-b' })
   try {
     const result = await preflight.execute(argsBase, exec)
     assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
     const fetchLine = findingsFor(result, 'web-fetch provider')[0]
     assert.equal(fetchLine.severity, 'info', JSON.stringify(fetchLine))
-    assert.match(fetchLine.remediation, /explicitly configured provider "fetch-b"/)
+    assert.match(fetchLine.remediation, /2 fetch provider\(s\) registered \(fetch-a, fetch-b\)/)
+    assert.match(fetchLine.remediation, /host owns which provider/)
+    assert.doesNotMatch(fetchLine.remediation, /ambiguous/)
   } finally {
-    delete web.config
-    web.fetchProviders.delete('fetch-b')
+    resetWeb()
   }
 }
 
-// ── 2b. the SAME two providers are healthy when one is explicitly selected ──
-// The host seam resolves `fetchProvider` first; cardinality is only a fallback.
+// ── 2u. readiness false on the fetch path: a WARNING, never a blocker ───────
 {
-  web.fetchProviders.set('fetch-b', { id: 'fetch-b', available: () => true })
-  web.fetchProviderId = 'fetch-b'
-  web.searchProviderId = 'search-a'
+  web.ready.fetch = false
   try {
     const result = await preflight.execute(argsBase, exec)
-    const fetchLine = findingsFor(result, 'web-fetch provider')[0]
-    assert.equal(fetchLine.severity, 'info', JSON.stringify(fetchLine))
-    assert.match(fetchLine.remediation, /explicitly configured provider "fetch-b"/)
     assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
+    const fetchLine = findingsFor(result, 'web-fetch provider')[0]
+    assert.equal(fetchLine.severity, 'warning')
+    assert.equal(fetchLine.blocked, false)
+    assert.match(fetchLine.remediation, /cannot authenticate the fetch path/)
+    assert.match(fetchLine.remediation, /credentials\/settings/)
   } finally {
-    delete web.fetchProviderId
-    delete web.searchProviderId
-    web.fetchProviders.delete('fetch-b')
+    resetWeb()
   }
 }
 
-// ── 2c. a configured id that is NOT registered is a blocker even alone ──────
-// The reverse mis-report of a count-based check: one usable provider plus a
-// selection naming a different, absent one is NOT healthy.
+// ── 2a. route-scoped search readiness is named separately ──────────────────
 {
-  web.fetchProviderId = 'fetch-missing'
+  web.ready.routes.set('prov', false)
   try {
     const result = await preflight.execute(argsBase, exec)
-    assert.equal(result.blocked, true)
-    const finding = findingsFor(result, 'web-fetch provider')[0]
-    assert.equal(finding.severity, 'blocker')
-    assert.equal(finding.owner, 'harness')
-    assert.match(finding.remediation, /configured as "fetch-missing"/)
-    assert.match(finding.remediation, /WEB_PROVIDER_CONFIGURED_MISSING/)
+    assert.equal(result.blocked, false, JSON.stringify(result.findings.filter((f) => f.blocked)))
+    const searchLine = findingsFor(result, 'web-search provider')[0]
+    assert.equal(searchLine.severity, 'warning')
+    assert.match(searchLine.remediation, /web_search path on route "prov"/)
+    assert.equal(findingsFor(result, 'web-fetch provider')[0].severity, 'info')
   } finally {
-    delete web.fetchProviderId
+    resetWeb()
   }
 }
 
-// A BLANK configured id is still a selection: the web seam keeps an empty
-// string (it only coalesces null/undefined) and looks the raw value up, so the
-// preflight must report it missing instead of trimming it away and calling the
-// deployment healthy right up to the first search.
+// ── 2a2. multiple search providers + readiness true: info ───────────────────
 {
-  web.fetchProviderId = ''
+  web.providers.search.push({ id: 'search-b' })
   try {
     const result = await preflight.execute(argsBase, exec)
-    assert.equal(result.blocked, true, 'a blank provider id is a selection, not an absent one')
-    const finding = findingsFor(result, 'web-fetch provider')[0]
-    assert.equal(finding.severity, 'blocker')
-    assert.match(finding.remediation, /WEB_PROVIDER_CONFIGURED_MISSING/)
+    const searchLine = findingsFor(result, 'web-search provider')[0]
+    assert.equal(searchLine.severity, 'info')
+    assert.match(searchLine.remediation, /2 search provider\(s\) registered \(search-a, search-b\)/)
+    assert.equal(result.blocked, false)
   } finally {
-    delete web.fetchProviderId
+    resetWeb()
   }
 }
 
-// ── 3. missing provider: a different blocker (ambiguity ≠ missing) ──────────
+// ── 2b. direct-search readiness is independent of the route scope ──────────
 {
-  web.fetchProviders.clear()
+  web.ready.direct = false
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    const searchLine = findingsFor(result, 'web-search provider')[0]
+    assert.equal(searchLine.severity, 'warning')
+    assert.match(searchLine.remediation, /direct search path/)
+    assert.doesNotMatch(searchLine.remediation, /route "prov"/)
+  } finally {
+    resetWeb()
+  }
+}
+
+// ── 2c. an EMPTY inventory is the blocker (nothing can serve the capability) ─
+{
+  web.providers.fetch = []
   try {
     const result = await preflight.execute(argsBase, exec)
     assert.equal(result.blocked, true)
     const missing = findingsFor(result, 'web-fetch provider')[0]
     assert.equal(missing.severity, 'blocker')
     assert.equal(missing.owner, 'harness')
-    assert.match(missing.remediation, /no usable web-fetch provider/)
-    assert.doesNotMatch(missing.remediation, /multiple/)
+    assert.match(missing.remediation, /no fetch provider is registered/)
+    assert.doesNotMatch(missing.remediation, /ambiguous/)
   } finally {
-    web.fetchProviders.set('fetch-a', { id: 'fetch-a', available: () => true })
+    resetWeb()
+  }
+}
+
+// ── 3. an empty SEARCH inventory blocks independently of fetch ─────────────
+{
+  web.providers.search = []
+  try {
+    const result = await preflight.execute(argsBase, exec)
+    assert.equal(result.blocked, true)
+    const missing = findingsFor(result, 'web-search provider')[0]
+    assert.equal(missing.severity, 'blocker')
+    assert.match(missing.remediation, /no search provider is registered/)
+    assert.equal(findingsFor(result, 'web-fetch provider')[0].severity, 'info')
+  } finally {
+    resetWeb()
   }
 }
 
@@ -505,6 +453,57 @@ function assertClosedShape(result) {
   } finally {
     subprocess.spawn = originalSpawn
     availableExes.delete('kpsewhich')
+  }
+}
+
+// ── 10. web service absent: a blocker naming the service ───────────────────
+{
+  const noWebRegistered = new Map()
+  orchestrator.apply({
+    get(name) {
+      if (name === 'fs') return fileService
+      if (name === 'subprocess') return subprocess
+      if (name === 'tools') return { register(definition) { noWebRegistered.set(definition.name, definition) } }
+      return undefined
+    },
+  })
+  const noWebPreflight = noWebRegistered.get('autoresearch_dependency_preflight')
+  assert.ok(noWebPreflight)
+  const result = await noWebPreflight.execute(argsBase, exec)
+  assert.equal(result.blocked, true, JSON.stringify(result.findings.filter((f) => f.blocked)))
+  const missing = findingsFor(result, 'web service')[0]
+  assert.equal(missing.severity, 'blocker')
+  assert.equal(missing.owner, 'harness')
+  assert.equal(missing.blocked, true)
+  assert.match(missing.remediation, /web service is not mounted/)
+}
+
+// ── 11. presearch preserves the seam's structured error code ───────────────
+{
+  const presearch = registered.get('autoresearch_presearch')
+  assert.ok(presearch, 'presearch tool registered')
+  const seamError = (message) => Object.assign(new Error(message), { code: 'WEB_PROVIDER_AMBIGUOUS' })
+  const originalSearch = web.search
+  const originalFetch = web.fetch
+  web.search = async () => { throw seamError('multiple search providers and no selection') }
+  web.fetch = async () => { throw seamError('multiple fetch providers and no selection') }
+  try {
+    const result = await presearch.execute({
+      baseDir,
+      runDir: 'runs/presearch-probe',
+      slice: 'probe',
+      queries: ['probe'],
+      fetchUrls: ['https://example.com/probe'],
+    }, exec)
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.direct, true)
+    assert.deepEqual(result.directErrors.map((entry) => ({ kind: entry.kind, code: entry.code })), [
+      { kind: 'search', code: 'WEB_PROVIDER_AMBIGUOUS' },
+      { kind: 'fetch', code: 'WEB_PROVIDER_AMBIGUOUS' },
+    ], 'the structured WebError code must survive into the tool result: ' + JSON.stringify(result.directErrors))
+  } finally {
+    web.search = originalSearch
+    web.fetch = originalFetch
   }
 }
 

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import yaml from 'js-yaml'
+import { TESTED_DSH_VERSION } from './compat-baseline.mjs'
 
 // Identity hashing must not depend on locale. `localeCompare` collates by
 // language rules (punctuation weight, case folding) whose implementation varies
@@ -13,21 +14,6 @@ import yaml from 'js-yaml'
 // code unit instead: total, locale-free, and identical everywhere.
 const byCodeUnit = (left, right) => (left < right ? -1 : left > right ? 1 : 0)
 
-// The installed DSH line this preset's surface was last verified against by
-// `scripts/verify-dsh-compat.mjs` (which validates the checkout against the
-// runtime's OWN declarations, not a version guess). Emitted as INFORMATIONAL
-// bundle metadata; it is not an admission requirement. Bump it when the surface
-// is re-verified against a new installation.
-//
-// Why no peer/engines requirement: measured on 0.2.1-rc.5, bundle admission
-// (`dsh-app-boot` loadProfileDirectory -> evaluatePluginCompatibility) evaluates
-// `engines.dsh` or `@deepseek-ai/dsh*` peers with semver
-// `{ includePrerelease: true }`. A range can therefore admit the tested
-// prerelease line, but no range can express "the surface this artifact was
-// tested against" — the 0.2.0-rc.2 -> 0.2.1-rc.5 breakage happened INSIDE one
-// admitted range. The install-time compatibility gate is the real requirement;
-// a peer pin here would only add a coarse boot-time block and pnpm link noise.
-const TESTED_DSH_VERSION = '0.2.1-rc.5'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sourceDir = path.join(root, 'src')

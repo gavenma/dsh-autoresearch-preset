@@ -2,12 +2,12 @@
 // Offline republish of a project's outputs/<projectId>/ folder (plan WS4
 // item 6). Uses the EXACT tested publish core from the generated bundle —
 // the same exposure computation, preflight, transactional staging, rollback
-// journal, and MANIFEST v8 that finalize_run uses.
+// journal, and MANIFEST that close_node uses.
 //
 // Usage:
 //   node scripts/republish-outputs.mjs --base-dir <workspace> --project-id <id> --source-root <runDir>
 //       [--output-root outputs] [--deliverables-file <file.json>]
-//       [--final-build-file <file.json>] [--write]
+//       [--final-builds-file <file.json>] [--write]
 //
 //   --base-dir           workspace root (contains the hidden project tree)
 //   --project-id         the project to republish (must equal plan.projectId)
@@ -16,29 +16,27 @@
 //   --output-root        outputs root (default: outputs)
 //   --deliverables-file  reviewed override JSON: { projectId, deliverables,
 //                        diagnosticMappings?, rebuildable? }. NEVER written
-//                        back to plan.json. Its presence makes the republish
-//                        an explicit new-policy exposure, even for legacy
-//                        (marker-absent) plans.
-//   --final-build-file   reviewed finalBuild JSON: { sourcePath, sourceHash,
-//                        flsPath?, flsHash?, pdfPath?, pdfHash? }. Verified
-//                        (hashes recomputed) for reproducible TeX source
-//                        packages; for PDF-only historical republish it
-//                        verifies the accepted PDF and requires no .fls.
+//                        back to plan.json.
+//   --final-builds-file  operator-reviewed array of canonical TeX build
+//                        records. The shared publish preflight rechecks the
+//                        PDF, recorder, master, and project input hashes.
 //   --write              actually publish (default is a dry run that prints
 //                        the proposed MANIFEST and changes nothing).
 //
 // Safety: project-id mismatch is rejected; unsafe ids are rejected; unmanaged
 // destination files are never pruned or clobbered (e.g. an existing GAV-*
 // report directory stays exactly as it is); the publish is transactional with
-// rollback, exactly like finalize.
+// rollback, exactly like finalize. Retry a pending Linear close before using
+// --write on that project's integration publication.
 import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const manifest = JSON.parse(await fs.readFile(path.join(root, 'tools', 'build-manifest.json'), 'utf8'))
-const { createLibraries } = await import(pathToFileURL(path.join(root, manifest.entries.orchestrator)).href)
+const { createLibraries, withNativePublishLock } = await import(pathToFileURL(path.join(root, manifest.entries.orchestrator)).href)
 const { computePublishSet, publishProjectDeliverables, hashFile } = createLibraries.helpers
 const core = createLibraries.core
 const projectstate = createLibraries.projectstate
@@ -50,6 +48,14 @@ if (typeof computePublishSet !== 'function' || typeof publishProjectDeliverables
 // exposes (the publish core is fops-abstract).
 function makeNodeFops() {
   return {
+    withPublishLock: (lockPath, task) => withNativePublishLock(lockPath, (argv) => {
+      const child = spawn(argv[0], argv.slice(1), { stdio: ['pipe', 'pipe', 'inherit'] })
+      const done = new Promise((resolve, reject) => {
+        child.once('error', reject)
+        child.once('exit', (exitCode) => resolve({ exitCode }))
+      })
+      return { stdin: child.stdin, stdout: child.stdout, done }
+    }, task),
     async resolveTarget(p) { return path.isAbsolute(p) ? p : path.resolve(p) },
     async stat(p) { try { return await fs.stat(p) } catch { return undefined } },
     async lstat(p) {
@@ -98,7 +104,7 @@ function readJsonFile(file) {
   }
 }
 
-export async function republish({ baseDir, projectId, sourceRoot, outputRoot = 'outputs', deliverablesFile = null, finalBuildFile = null, write = false, now = Date.now() }) {
+export async function republish({ baseDir, projectId, sourceRoot, outputRoot = 'outputs', deliverablesFile = null, finalBuildsFile = null, write = false, now = Date.now() }) {
   const fops = makeNodeFops()
   const idError = core.projectIdError(projectId)
   if (idError) throw new Error(idError)
@@ -126,44 +132,19 @@ export async function republish({ baseDir, projectId, sourceRoot, outputRoot = '
     if (!Array.isArray(override.deliverables)) throw new Error('override file must carry a deliverables array')
   }
 
-  let finalBuild = null
-  let acceptance = null
-  try {
-    acceptance = await fops.readJson(path.join(sourceAbs, 'acceptance.json'))
-    if (acceptance && typeof acceptance === 'object' && acceptance.finalBuild && typeof acceptance.finalBuild === 'object') finalBuild = acceptance.finalBuild
-  } catch {}
-  if (finalBuildFile) {
-    const reviewed = readJsonFile(finalBuildFile)
-    if (!reviewed || typeof reviewed !== 'object') throw new Error('final-build file must be a JSON object')
-    for (const field of ['sourcePath', 'sourceHash']) {
-      if (typeof reviewed[field] !== 'string' || !reviewed[field]) throw new Error('final-build file requires ' + field)
+  let acceptance = await fops.readJson(path.join(sourceAbs, 'acceptance.json'))
+  if (finalBuildsFile) {
+    const finalBuilds = readJsonFile(finalBuildsFile)
+    if (!Array.isArray(finalBuilds) || !finalBuilds.every(core.validTexBuildRecord)) {
+      throw new Error('--final-builds-file requires an array of canonical TeX build lineage records')
     }
-    finalBuild = reviewed
+    acceptance = { ...acceptance, finalBuilds }
   }
-
-  const effectiveFinalBuild = finalBuild
-  // Reviewed finalBuild verification for the record itself (hash recomputed
-  // against the source root). Paths are confined before any filesystem read.
-  // rebuildable: true additionally requires the recorder pair, enforced by the
-  // shared publish core.
-  if (effectiveFinalBuild) {
-    const safeFinalBuildPath = (value, field) => {
-      if (typeof value !== 'string' || !value.trim() || path.isAbsolute(value) || value.includes('\\') || value.split('/').includes('..')) {
-        throw new Error('final-build ' + field + ' must be a safe relative path under --source-root')
-      }
-      return path.join(sourceAbs, value)
-    }
-    const srcHash = await hashFile(fops, safeFinalBuildPath(effectiveFinalBuild.sourcePath, 'sourcePath'))
-    if (srcHash !== effectiveFinalBuild.sourceHash) {
-      throw new Error('finalBuild verification failed: sourcePath ' + effectiveFinalBuild.sourcePath + ' hash mismatch (recorded ' + String(effectiveFinalBuild.sourceHash).slice(0, 12) + '… now ' + (srcHash || 'missing').slice(0, 12) + '…)')
-    }
-    if (effectiveFinalBuild.pdfPath) {
-      const pdfHash = await hashFile(fops, safeFinalBuildPath(effectiveFinalBuild.pdfPath, 'pdfPath'))
-      if (pdfHash !== effectiveFinalBuild.pdfHash) {
-        throw new Error('finalBuild verification failed: pdfPath ' + effectiveFinalBuild.pdfPath + ' hash mismatch (recorded ' + String(effectiveFinalBuild.pdfHash).slice(0, 12) + '… now ' + (pdfHash || 'missing').slice(0, 12) + '…)')
-      }
-    }
-  }
+  const loadedState = await projectstate.loadState(fops, baseDir, projectId, plan, loadedPlan.artifactRoot)
+  const nodeRunDirs = Object.entries(loadedState.state?.nodes ?? {}).flatMap(([nodeId, entry]) => {
+    if (!entry.runDir) return []
+    return [{ nodeId, runDirAbs: path.resolve(baseDir, entry.runDir) }]
+  })
 
   const integrationId = plan.integrationId ?? 'integration'
   const integrationContract = core.nodeContract(plan, integrationId)
@@ -195,20 +176,16 @@ export async function republish({ baseDir, projectId, sourceRoot, outputRoot = '
     mappings = Array.isArray(rawProject.diagnosticMappings) ? rawProject.diagnosticMappings : []
     rebuildable = rawProject.rebuildable === true
   }
-  if (rebuildable && !effectiveFinalBuild) {
-    throw new Error('rebuildable: true requires a finalBuild record (acceptance.json or --final-build-file)')
-  }
-
   const computed = await computePublishSet({
     fops,
     baseDir,
     runDirAbs: sourceAbs,
-    nodeRunDirs: [],
+    nodeRunDirs,
     isTex,
     deliverableSpecs: specs,
     rebuildable,
     diagnosticMappings: mappings,
-    acceptance: effectiveFinalBuild ? { ...acceptance, finalBuild: effectiveFinalBuild } : acceptance,
+    acceptance,
   })
   if (!computed.ok) throw new Error('republish preflight failed: ' + computed.errors.join('; '))
 
@@ -247,7 +224,23 @@ export async function republish({ baseDir, projectId, sourceRoot, outputRoot = '
     return proposed
   }
 
-  const result = await publishProjectDeliverables(fops, baseDir, outputRoot, projectId, computed, {
+  const readFreshState = async () => {
+    const current = await projectstate.loadState(fops, baseDir, projectId, plan, loadedPlan.artifactRoot)
+    if (current.health !== 'valid') throw new Error('cannot republish without a valid project journal: ' + current.path)
+    return current.state
+  }
+  const publishFops = {
+    ...fops,
+    withPublishLock: (lockPath, task) => fops.withPublishLock(lockPath, async () => {
+      const state = await readFreshState()
+      const integration = state.nodes[integrationId]
+      if (state.project?.completionAuthority === 'linear' && integration?.completionManifestDigest && integration.projectionStatus !== 'confirmed') {
+        throw new Error('a Linear publication is awaiting confirmation. Retry autoresearch_close_node for the same integration run before republishing.')
+      }
+      return task()
+    }),
+  }
+  const result = await publishProjectDeliverables(publishFops, baseDir, outputRoot, projectId, computed, {
     runId: 'republish-' + projectId,
     runRelDir: integrationRunRel,
     planRevision: plan.revision ?? null,
@@ -255,6 +248,11 @@ export async function republish({ baseDir, projectId, sourceRoot, outputRoot = '
     rebuildable,
     integrationRunRel,
     now,
+    readCommittedManifestDigest: async ({ candidateManifestDigest }) => {
+      const state = await readFreshState()
+      if (state.nodes[integrationId]?.completionManifestDigest === candidateManifestDigest) return candidateManifestDigest
+      return state.integration?.lastKnownGood?.manifestDigest ?? null
+    },
   })
   if (!result.ok) throw new Error('republish failed: ' + result.errors.join('; '))
   return { dryRun: false, ...result }
@@ -266,7 +264,7 @@ async function main() {
     args = parseArgs(process.argv.slice(2))
   } catch (error) {
     console.error(error.message)
-    console.error('Usage: node scripts/republish-outputs.mjs --base-dir <workspace> --project-id <id> --source-root <runDir> [--output-root outputs] [--deliverables-file file.json] [--final-build-file file.json] [--write]')
+    console.error('Usage: node scripts/republish-outputs.mjs --base-dir <workspace> --project-id <id> --source-root <runDir> [--output-root outputs] [--deliverables-file file.json] [--final-builds-file file.json] [--write]')
     process.exit(2)
   }
   for (const required of ['base-dir', 'project-id', 'source-root']) {
@@ -283,7 +281,7 @@ async function main() {
       sourceRoot: args['source-root'],
       outputRoot: args['output-root'] ?? 'outputs',
       deliverablesFile: args['deliverables-file'] ?? null,
-      finalBuildFile: args['final-build-file'] ?? null,
+      finalBuildsFile: args['final-builds-file'] ?? null,
       write: Boolean(args.write),
     })
     console.log(JSON.stringify(result, null, 2))
